@@ -83,14 +83,14 @@ async def handle_event(request: web.Request) -> web.Response:
         if act == "movie_request":
             query = (intent.get("query") or "").strip()
             if is_group:
-                actions.append({"type": "text", "target_jid": chat_jid, "text": "📥 Movie එක ගන්න මගේ inbox එකට movie නම එවන්න මචන්!"})
+                actions.append({"type": "text", "target_jid": chat_jid, "text": "📥 ෆිල්ම් එක ගන්න මගේ inbox එකට නම එවන්නකෝ!"})
                 return web.json_response({"actions": actions})
             if not query or query.lower() in ("movie", "film", "මූවි", "ෆිල්ම්"):
-                actions.append({"type": "text", "target_jid": chat_jid, "text": "🎬 මොන movie එකද ඕනෙ මචන්? නම එවන්න — මම හොයලා poll එකක් දාන්නම්!"})
+                actions.append({"type": "text", "target_jid": chat_jid, "text": "🎬 ඔයාට ඕනෙ මොන ෆිල්ම් එකද? නම එවන්නකෝ — මම හොයලා poll එකක් දාන්නම්!"})
                 return web.json_response({"actions": actions})
             cands = await asyncio.to_thread(mb.search_movies, query, 4)
             if not cands:
-                actions.append({"type": "text", "target_jid": chat_jid, "text": f"❌ '{query}' වලට ගැළපෙන movie එකක් හම්බුනේ නෑ මචන් — නම ටිකක් වෙනස් කරලා බලමුද?"})
+                actions.append({"type": "text", "target_jid": chat_jid, "text": f"😔 '{query}' වලට ගැළපෙන ෆිල්ම් එකක් හම්බුනේ නෑනේ — නම ටිකක් වෙනස් කරලා බලමුද?"})
                 return web.json_response({"actions": actions})
 
             options = [f"{i+1}. {c['title']}" for i, c in enumerate(cands)]
@@ -98,16 +98,19 @@ async def handle_event(request: web.Request) -> web.Response:
             hash_map = {mb.poll_option_hash(opt): c for opt, c in zip(options, cands)}
             PENDING_MOVIES[chat_jid] = {"candidates": cands, "hash_map": hash_map}
 
-            # Send Poll + Leda Voice Confirmation!
+            # Send Poll + Sweet Innocent Female Leda Voice Confirmation!
             actions.append({
                 "type": "poll",
                 "target_jid": chat_jid,
-                "poll_name": f"🎬 '{query}' — හරියටම මේකද මචන්?",
+                "poll_name": f"🎬 '{query}' — ඔයා හොයන්නෙ මේකද?",
                 "poll_options": options,
                 "session_key": chat_jid,
             })
             try:
-                voice_prompt = f"මචන්, '{cands[0]['title']}' මූවි එකද ඔයා හොයන්නෙ? මම දාපු poll එකෙන් හරි, අංක 1, 2 කියලා reply කරලා හරි confirm කරන්න — confirm කළ ගමන් ගෲප් එකට දාන්නම්!"
+                voice_prompt = (
+                    f"හලෝ, ඔයා හොයන්නෙ '{cands[0]['title']}' ෆිල්ම් එකද? "
+                    "මම දාපු poll එකෙන් හරි, අංක 1, 2 කියලා reply කරලා හරි කියන්නකෝ — කිව්ව ගමන්ම මම ගෲප් එකට දාන්නම් හරිද!"
+                )
                 ogg = await asyncio.to_thread(gs.generate_tts_ogg, voice_prompt, "Leda")
                 actions.append({"type": "voice", "target_jid": chat_jid, "file_path": ogg})
             except Exception as e:
@@ -134,9 +137,9 @@ async def handle_event(request: web.Request) -> web.Response:
                 "type": "document",
                 "target_jid": chat_jid,
                 "file_path": pdf_path,
-                "file_name": "nexus_sinhala_doc.pdf",
+                "file_name": "filmfeed_sinhala_doc.pdf",
                 "mime_type": "application/pdf",
-                "caption": "📄 Sinhala Unicode PDF ready!",
+                "caption": "📄 FILMFEED MOVIE BOT — Sinhala Unicode PDF ready!",
             })
 
         elif act == "video_mute" and media_type == "video" and media_path:
@@ -160,7 +163,7 @@ async def handle_event(request: web.Request) -> web.Response:
         elif act == "image_edit":
             img_prompt = intent.get("image_prompt") or text
             out_img = await asyncio.to_thread(gs.generate_or_edit_image, img_prompt, media_path if media_type in ("image", "sticker") else "")
-            actions.append({"type": "image", "target_jid": chat_jid, "file_path": out_img, "caption": "🎨 Gemini Image Studio"})
+            actions.append({"type": "image", "target_jid": chat_jid, "file_path": out_img, "caption": "🎨 FILMFEED MOVIE BOT — Image Studio"})
 
         elif act == "voice_reply":
             reply_txt = await asyncio.to_thread(gs.analyze_and_chat, text, media_path, mime_type)
@@ -185,27 +188,53 @@ async def process_movie_delivery(chosen: dict, requester_jid: str, target_groups
     dest_jids = target_groups if target_groups else [requester_jid]
     try:
         dl = await asyncio.to_thread(mb.resolve_and_download, chosen, "720p")
-        caption = f"🎬 *{dl['title']}* ({dl['quality']})\n📥 Requested via Nexus AI Studio"
+        year_line = f"📅 *Year:* {dl['year']}\n" if dl.get("year") else ""
+        rating_line = f"⭐ *Rating:* {dl['rating']}/10\n" if dl.get("rating") else ""
+        desc_line = f"\n📝 _{dl['description']}..._\n" if dl.get("description") else ""
+
+        detail_card = (
+            f"🎬 *FILMFEED MOVIE BOT • CINEMA RELEASE* 🍿\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔥 *{dl['title']}*\n"
+            f"🌟 *Quality:* {dl['quality']} • *Size:* {dl['size_text']}\n"
+            f"{rating_line}{year_line}"
+            f"⚡ *Audio / Sub:* Sinhala Subtitles Included\n"
+            f"━━━━━━━━━━━━━━━━━━━━"
+            f"{desc_line}\n"
+            f"🍿 _චිත්‍රපටය මේ දැන්ම සමූහය වෙත ලැබෙනු ඇත..._"
+        )
+
         for gjid in dest_jids:
+            if dl.get("poster_card_path") and os.path.exists(dl["poster_card_path"]):
+                actions.append({
+                    "type": "image",
+                    "target_jid": gjid,
+                    "file_path": dl["poster_card_path"],
+                    "caption": detail_card,
+                })
+            else:
+                actions.append({"type": "text", "target_jid": gjid, "text": detail_card})
+
             actions.append({
                 "type": "document",
                 "target_jid": gjid,
                 "file_path": dl["file_path"],
                 "file_name": dl["file_name"],
                 "mime_type": "video/mp4",
-                "caption": caption,
+                "caption": f"🎬 *{dl['title']}* ({dl['quality']})\n📥 *FILMFEED MOVIE BOT*",
             })
+
         if dest_jids != [requester_jid]:
             actions.append({
                 "type": "text",
                 "target_jid": requester_jid,
-                "text": f"✅ *{dl['title']}* ගෲප් එකට upload කළා මචන්!",
+                "text": f"✅ *{dl['title']}* ගෲප් එකට ලස්සනට දැම්මා!",
             })
     except Exception as e:
         actions.append({
             "type": "text",
             "target_jid": requester_jid,
-            "text": f"❌ Movie download failed for {chosen['title']}: {e}",
+            "text": f"😔 *{chosen['title']}* ගන්න බැරි වුණානේ: {e}",
         })
     return actions
 

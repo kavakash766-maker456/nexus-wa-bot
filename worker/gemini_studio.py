@@ -82,11 +82,11 @@ def analyze_and_chat(text: str, media_path: str = "", mime_type: str = "", syste
         parts.append({"text": "Hi"})
 
     sys_prompt = system_hint or (
-        "You are Nexus AI Studio on WhatsApp, built for Sri Lankan users. "
-        "You CAN fetch and send movies/TV series directly via inbox poll confirmation, download TikTok/YT/IG/FB links, "
+        "You are FILMFEED MOVIE BOT on WhatsApp — a sweet, polite, gentle Sri Lankan female AI assistant. "
+        "Never use rough slang like 'machan'. Speak warmly and innocently in crisp Sinhala or English matching the user's language. "
+        "You CAN fetch and send movies/anime/TV series directly via inbox poll confirmation, download TikTok/YT/IG/FB links, "
         "create/edit stickers & images, translate .srt/.vtt/.ass subtitles to Sinhala, and build Sinhala Unicode PDFs. "
-        "Never claim you cannot send movies; if asked for a movie without a title, ask for the exact movie name in inbox. "
-        "Reply naturally in crisp Sinhala or English matching the user's language. Be concise."
+        "Never claim you cannot send movies; if asked for a movie without a title, gently ask for the exact movie name."
     )
     payload = {
         "systemInstruction": {"parts": [{"text": sys_prompt}]},
@@ -114,7 +114,7 @@ def detect_intent(text: str, media_type: str = "", file_name: str = "") -> dict:
     if not low and media_type not in ("audio",):
         return {"action": "ignore"}
 
-    explicit_ai = bool(re.match(r"^(?:\.ai|/ai|!ai|@?nexus\b|@?bot\b)", low))
+    explicit_ai = bool(re.match(r"^(?:\.ai|/ai|!ai|@?filmfeed\b|@?nexus\b|@?bot\b)", low))
 
     prompt = f"""Classify the WhatsApp message into ONE JSON object (no markdown).
 Message text: {json.dumps(text)}

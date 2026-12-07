@@ -112,9 +112,16 @@ def search_sinhalasub(query: str) -> list:
             continue
         seen.add(href)
         
-        h3 = item.find("h3") or item.find(".title")
-        title = h3.get_text(" ", strip=True) if h3 else (a.get("title") or "Movie")
+        h3 = item.select_one("h3, h2, .title, .data h3, .name")
         img = item.find("img")
+        slug_title = re.sub(r"-(sinhala-subtitles|sinhala-sub|sinhala)$", "", href.rstrip("/").split("/")[-1], flags=re.I).replace("-", " ").title()
+        title = (
+            (h3.get_text(" ", strip=True) if h3 else "")
+            or (a.get("title") or "").strip()
+            or ((img.get("alt") or "").strip() if img else "")
+            or slug_title
+            or "Movie"
+        )
         poster = (img.get("data-src") or img.get("data-original") or img.get("src") or "").strip() if img else ""
         
         # Calculate overlap score
