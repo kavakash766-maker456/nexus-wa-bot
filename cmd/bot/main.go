@@ -55,7 +55,7 @@ func main() {
 		panic(fmt.Errorf("sqlite init: %w", err))
 	}
 
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		panic(fmt.Errorf("get device: %w", err))
 	}
