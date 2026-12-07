@@ -1,0 +1,84 @@
+name: Nexus AI WhatsApp Bot 24/7
+
+on:
+  workflow_dispatch:
+    inputs:
+      reset_bot:
+        description: 'Force New QR / Pair Code (94782088603)'
+        required: false
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [restart_nexus_bot]
+
+concurrency:
+  group: nexus-wa-bot-instance
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  run-nexus-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install System Dependencies (FFmpeg & Noto Sinhala Fonts)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf2.0-0 libffi-dev fonts-noto-core fonts-noto-ui-core fonts-dejavu
+          ffmpeg -version | head -n 1
+
+      - name: Install Python Studio Dependencies
+        run: pip install --no-cache-dir -r worker/requirements.txt
+
+      - name: Build Go whatsmeow Native Binary
+        run: |
+          go mod tidy
+          CGO_ENABLED=1 go build -o /tmp/nexus-bot ./cmd/bot
+
+      - name: Run Nexus AI Studio + whatsmeow Engine (24/7 Rotation)
+        env:
+          BOT_PHONE: "94782088603"
+          TARGET_GROUP_JIDS: "120363419930344447@g.us,120363428509877949@g.us"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+          SESSION_VAULT_DESC: "nexus-whatsmeow-session-v1"
+          RESET_BOT: ${{ inputs.reset_bot || 'false' }}
+          LOG_LEVEL: "INFO"
+        run: |
+          mkdir -p data /tmp/wa_media
+          python worker/server.py &
+          WORKER_PID=$!
+          trap "kill $WORKER_PID 2>/dev/null || true" EXIT
+
+          timeout 16200 /tmp/nexus-bot || true
+          echo "⏳ 4.5-hour cycle finished cleanly; handing off to next runner..."
+
+      - name: Trigger Next 24/7 Cycle
+        if: always() && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sleep 3
+          curl -s -X POST \
+            -H "Authorization: token $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/nexus_bot.yml/dispatches" \
+            -d '{"ref":"main","inputs":{"reset_bot":"false"}}'
