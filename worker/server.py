@@ -72,13 +72,22 @@ async def handle_event(request: web.Request) -> web.Response:
             )
             print(f"[VoiceTranscript] {text}")
 
-        # 4. ZERO-MENU AI INTENT ROUTER
+        # 4. ZERO-MENU AI INTENT ROUTER (STRICTLY SELECTIVE — NO SPAM)
         intent = await asyncio.to_thread(gs.detect_intent, text, media_type, file_name)
-        act = intent.get("action", "chat")
-        print(f"[Intent] chat={chat_jid} action={act} data={intent}")
+        act = intent.get("action", "ignore")
+        print(f"[Intent] chat={chat_jid} group={is_group} action={act} data={intent}")
 
-        if act == "movie_request" and not is_group:
-            query = intent.get("query") or text
+        if act == "ignore":
+            return web.json_response({"actions": []})
+
+        if act == "movie_request":
+            query = (intent.get("query") or "").strip()
+            if is_group:
+                actions.append({"type": "text", "target_jid": chat_jid, "text": "📥 Movie එක ගන්න මගේ inbox එකට movie නම එවන්න මචන්!"})
+                return web.json_response({"actions": actions})
+            if not query or query.lower() in ("movie", "film", "මූවි", "ෆිල්ම්"):
+                actions.append({"type": "text", "target_jid": chat_jid, "text": "🎬 මොන movie එකද ඕනෙ මචන්? නම එවන්න — මම හොයලා poll එකක් දාන්නම්!"})
+                return web.json_response({"actions": actions})
             cands = await asyncio.to_thread(mb.search_movies, query, 4)
             if not cands:
                 actions.append({"type": "text", "target_jid": chat_jid, "text": f"❌ '{query}' වලට ගැළපෙන movie එකක් හම්බුනේ නෑ මචන් — නම ටිකක් වෙනස් කරලා බලමුද?"})
@@ -159,7 +168,7 @@ async def handle_event(request: web.Request) -> web.Response:
             ogg = await asyncio.to_thread(gs.generate_tts_ogg, reply_txt, voice)
             actions.append({"type": "voice", "target_jid": chat_jid, "file_path": ogg})
 
-        else:
+        elif act == "chat":
             reply = await asyncio.to_thread(gs.analyze_and_chat, text, media_path, mime_type)
             if reply:
                 actions.append({"type": "text", "target_jid": chat_jid, "text": reply})

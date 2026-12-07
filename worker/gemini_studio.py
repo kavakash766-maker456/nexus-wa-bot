@@ -11,7 +11,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-CHAT_MODEL = os.environ.get("GEMINI_CHAT_MODEL", "gemini-3.8-flash")
+CHAT_MODEL = os.environ.get("GEMINI_CHAT_MODEL", "gemini-2.5-flash")
 PRO_MODEL = os.environ.get("GEMINI_PRO_MODEL", "gemini-4-hydrogen")
 TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
 IMAGE_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image")
@@ -47,6 +47,21 @@ def _post_gemini(model: str, payload: dict, timeout: int = 120) -> dict:
         raise RuntimeError(f"Gemini {model} HTTP {e.code}: {body[:400]}")
 
 
+def _post_gemini_fallback(payload: dict, timeout: int = 45) -> dict:
+    models = []
+    for m in (CHAT_MODEL, "gemini-2.5-flash", "gemini-3.8-flash"):
+        if m and m not in models:
+            models.append(m)
+    last_err = None
+    for m in models:
+        try:
+            return _post_gemini(m, payload, timeout=timeout)
+        except Exception as e:
+            last_err = e
+            print(f"[GeminiFallback] {m} failed: {e}")
+    raise last_err
+
+
 def _extract_text(res: dict) -> str:
     cands = res.get("candidates") or []
     if not cands:
@@ -68,36 +83,57 @@ def analyze_and_chat(text: str, media_path: str = "", mime_type: str = "", syste
 
     sys_prompt = system_hint or (
         "You are Nexus AI Studio on WhatsApp, built for Sri Lankan users. "
-        "Reply naturally in crisp Sinhala or English matching the user's language. "
-        "Be warm, concise, and helpful."
+        "You CAN fetch and send movies/TV series directly via inbox poll confirmation, download TikTok/YT/IG/FB links, "
+        "create/edit stickers & images, translate .srt/.vtt/.ass subtitles to Sinhala, and build Sinhala Unicode PDFs. "
+        "Never claim you cannot send movies; if asked for a movie without a title, ask for the exact movie name in inbox. "
+        "Reply naturally in crisp Sinhala or English matching the user's language. Be concise."
     )
     payload = {
         "systemInstruction": {"parts": [{"text": sys_prompt}]},
         "contents": [{"role": "user", "parts": parts}],
     }
-    try:
-        return _extract_text(_post_gemini(CHAT_MODEL, payload))
-    except Exception:
-        return _extract_text(_post_gemini("gemini-2.5-flash", payload))
+    return _extract_text(_post_gemini_fallback(payload, timeout=60))
 
 
 def detect_intent(text: str, media_type: str = "", file_name: str = "") -> dict:
-    prompt = f"""Classify the user's WhatsApp message into ONE JSON object (no markdown fences).
+    low = (text or "").lower().strip()
+
+    # Fast deterministic routes (zero Gemini latency/quota)
+    if media_type == "document" and file_name.lower().endswith((".srt", ".vtt", ".ass", ".zip")):
+        return {"action": "translate_sub"}
+
+    m_url = re.search(
+        r"https?://(?:www\.|vm\.|vt\.|m\.)?(?:tiktok\.com|youtube\.com|youtu\.be|instagram\.com|facebook\.com|fb\.watch|x\.com|twitter\.com|reddit\.com)/\S+",
+        text or "",
+        re.I,
+    )
+    if m_url:
+        audio_only = any(k in low for k in ("mp3", "audio", "song", "sindu", "සිංදු"))
+        return {"action": "social_download", "url": m_url.group(0), "audio_only": audio_only}
+
+    if not low and media_type not in ("audio",):
+        return {"action": "ignore"}
+
+    explicit_ai = bool(re.match(r"^(?:\.ai|/ai|!ai|@?nexus\b|@?bot\b)", low))
+
+    prompt = f"""Classify the WhatsApp message into ONE JSON object (no markdown).
 Message text: {json.dumps(text)}
 Attached media_type: {json.dumps(media_type)}
 Attached file_name: {json.dumps(file_name)}
+Explicitly addressed to AI/bot: {str(explicit_ai).lower()}
 
 Actions:
-- "movie_request": user asks for a movie or TV series (e.g. "inception deepan", "breaking bad S2 E1", "film ekak ona"). Extract "query", optional "quality" ("480p"/"720p"/"1080p").
-- "translate_sub": attached .srt/.vtt/.ass/.zip OR user asks to translate subtitles to Sinhala. Extract "query" if movie name given.
+- "movie_request": user asks for a movie or TV series (e.g. "inception deepan", "breaking bad S2 E1", "film ekak ona", "මට මේ මූවි එක දීපන්"). Extract "query" (just the movie/series name, or "" if no title was given yet), optional "quality".
+- "translate_sub": attached .srt/.vtt/.ass/.zip OR user asks to translate subtitles to Sinhala.
 - "create_pdf": user asks to convert attached photo(s) or text notes into a PDF.
 - "sound_studio": user wants to add meme/YouTube music/sound effect to a photo/sticker/video. Extract "sound_query".
 - "video_mute": user wants to mute/remove audio from attached video.
 - "video_dub": user wants AI voiceover/dubbing/singing/rap on attached video or audio. Extract "dub_prompt".
 - "social_download": message contains TikTok/Instagram/Facebook/YouTube/X/Reddit video link. Extract "url" and "audio_only" (bool).
-- "image_edit": user wants to generate a logo/image/poster or edit an attached photo. Extract "image_prompt".
-- "voice_reply": user asks for a voice note, singing, or rap (or sent an audio voice note asking a question). Extract "voice" (default "Leda").
-- "chat": normal conversation, sticker/photo vision question, weather, news, past papers, etc.
+- "image_edit": user wants to generate a sticker/logo/image/poster or edit an attached photo/sticker. Extract "image_prompt".
+- "voice_reply": user asks for a voice note, singing, or rap. Extract "voice" (default "Leda").
+- "chat": ONLY when the user explicitly addresses the AI/bot (e.g. ".ai ...", "nexus ...", or directly asks the AI a clear question like weather, news, past papers, or photo/voice analysis).
+- "ignore": casual conversation, greetings ("hi", "ado", "mokada wenne", "kohomada"), random chatter, laughs, or random messages that are NOT requesting any bot feature above. Default to "ignore" when unsure!
 
 Return ONLY valid JSON: {{"action": "...", "query": "...", "quality": "720p", "url": "...", "audio_only": false, "sound_query": "...", "dub_prompt": "...", "image_prompt": "...", "voice": "Leda"}}"""
 
@@ -106,10 +142,29 @@ Return ONLY valid JSON: {{"action": "...", "query": "...", "quality": "720p", "u
         "generationConfig": {"responseMimeType": "application/json"},
     }
     try:
-        raw = _extract_text(_post_gemini(CHAT_MODEL, payload))
-        return json.loads(raw)
-    except Exception:
+        raw = _extract_text(_post_gemini_fallback(payload, timeout=25))
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
+        data = json.loads(raw)
+        if isinstance(data, dict) and data.get("action"):
+            if explicit_ai and data["action"] == "ignore":
+                data["action"] = "chat"
+            return data
+    except Exception as e:
+        print(f"[DetectIntent] fallback triggered: {e}")
+
+    # Keyword safety net if Gemini fails
+    if any(k in low for k in ("movie", "film", "මූවි", "ෆිල්ම්", "series", "episode")):
+        cleaned = re.sub(r"\b(movie|film|ekak|eka|deepan|danna|ona|one|mata|machan|pls|please|download)\b", "", low, flags=re.I).strip()
+        return {"action": "movie_request", "query": cleaned}
+    if any(k in low for k in ("sticker", "ස්ටිකර්", "logo", "poster", "generate image")):
+        return {"action": "image_edit", "image_prompt": text}
+    if "pdf" in low:
+        return {"action": "create_pdf"}
+    if "sub" in low or "subtitle" in low:
+        return {"action": "translate_sub"}
+    if explicit_ai:
         return {"action": "chat"}
+    return {"action": "ignore"}
 
 
 def generate_tts_ogg(text: str, voice_name: str = "Leda", out_dir: str = "/tmp/wa_media") -> str:
@@ -216,7 +271,7 @@ def translate_subtitle_file(sub_path: str, out_dir: str = "/tmp/wa_media") -> st
             "Translate each numbered subtitle line into natural spoken Sinhala (casual conversational Sinhala). "
             "Keep [index] prefixes exact. Output ONLY the translated [index] lines:\n\n" + numbered
         )
-        out = _extract_text(_post_gemini(CHAT_MODEL, {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}))
+        out = _extract_text(_post_gemini_fallback({"contents": [{"role": "user", "parts": [{"text": prompt}]}]}, timeout=45))
         mapped = {}
         for m in re.finditer(r"^\[(\d+)\]\s*(.+)$", out, re.M):
             mapped[int(m.group(1))] = m.group(2).strip()
