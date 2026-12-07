@@ -1,29 +1,140 @@
 import asyncio
 import os
 import re
-import shutil
-import tempfile
 from aiohttp import web
 
 import gemini_studio as gs
 import movie_bridge as mb
 
-# Per-user pending states
-PENDING_MOVIES = {}   # sender_key -> {"candidates": [...]}
-PENDING_PDF_IMGS = {} # chat_jid -> [copied_img_paths]
+# Per-user conversational state for FILMFEED MOVIE BOT
+# stage: "pick_title" | "pick_episodes" | "pick_delivery"
+PENDING_SESSIONS = {}
+
+
+def _parse_episode_spec(text: str):
+    low = (text or "").lower().strip()
+    m_s = re.search(r"(?:season|seson|sesan|සීසන්|s)\s*(\d+)", low, re.I)
+    m_rng = re.search(r"(?:episode|ep|එපිසෝඩ්|e)?\s*(\d+)\s*(?:වෙනි.*?)?(?:idala|indala|to|-|ඉඳල|ඉදල)\s*(\d+)", low, re.I)
+    m_e = re.search(r"(?:episode|ep|එපිසෝඩ්|e)\s*(\d+)", low, re.I)
+    m_num_only = re.fullmatch(r"(\d+)", low)
+    season = int(m_s.group(1)) if m_s else None
+    ep_start = None
+    ep_end = None
+    if m_rng:
+        ep_start = int(m_rng.group(1))
+        ep_end = int(m_rng.group(2))
+    elif m_e:
+        ep_start = int(m_e.group(1))
+        ep_end = ep_start
+    elif m_num_only and not season:
+        ep_start = int(m_num_only.group(1))
+        ep_end = ep_start
+    return season, ep_start, ep_end
+
+
+async def _voice_action(chat_jid: str, situation: str, context: str) -> dict | None:
+    try:
+        ogg = await asyncio.to_thread(gs.generate_sweet_girl_voice, situation, context)
+        return {"type": "voice", "target_jid": chat_jid, "file_path": ogg}
+    except Exception as e:
+        print(f"[TTS] Note: {e}")
+        return None
+
+
+async def _advance_after_title(sess: dict, chat_jid: str, target_groups: list) -> list:
+    chosen = sess["chosen"]
+    is_series = bool(chosen.get("is_series")) or bool(sess.get("season") or sess.get("ep_start"))
+    if is_series and not sess.get("episodes_resolved"):
+        eps = await asyncio.to_thread(mb.get_series_episodes, chosen)
+        if eps:
+            sess["all_episodes"] = eps
+            sess["episodes_resolved"] = True
+            filtered = mb.filter_episodes(eps, sess.get("season"), sess.get("ep_start"), sess.get("ep_end"))
+            if sess.get("ep_start") is None:
+                seasons = {}
+                for e in eps:
+                    s_num = int(e.get("season") or 1)
+                    seasons[s_num] = seasons.get(s_num, 0) + 1
+                s_summary = ", ".join(f"Season {k} ({v} eps)" for k, v in sorted(seasons.items()))
+                sess["stage"] = "pick_episodes"
+                PENDING_SESSIONS[chat_jid] = sess
+                acts = [{
+                    "type": "text",
+                    "target_jid": chat_jid,
+                    "text": (
+                        f"📺 *{chosen['title']}*\n"
+                        f"Available: {s_summary}\n\n"
+                        f"ඔයාට ඕනෙ මොන Season එකේ මොන Episodes ටිකද කියන්නකෝ? "
+                        f"(උදා: _Season 2 Episode 5 idala 10 wenakam_ හෝ _S1 E1_)"
+                    ),
+                }]
+                va = await _voice_action(chat_jid, "ask_episodes", chosen["title"])
+                if va:
+                    acts.append(va)
+                return acts
+            if not filtered:
+                sess["stage"] = "pick_episodes"
+                PENDING_SESSIONS[chat_jid] = sess
+                return [{
+                    "type": "text",
+                    "target_jid": chat_jid,
+                    "text": f"😔 ඒ Season/Episode numbers හම්බුනේ නෑනේ — මුළු episodes {len(eps)}ක් තියෙනවා. ආයෙ හරි Season/Episode එක කියන්නකෝ!",
+                }]
+            sess["selected_episodes"] = filtered[:15]
+
+    if not sess.get("delivery"):
+        sess["stage"] = "pick_delivery"
+        PENDING_SESSIONS[chat_jid] = sess
+        label = chosen["title"]
+        if sess.get("selected_episodes"):
+            eps = sess["selected_episodes"]
+            label = f"{chosen['title']} (S{eps[0]['season']:02d} E{eps[0]['episode']:02d}" + (f"-E{eps[-1]['episode']:02d})" if len(eps) > 1 else ")")
+        acts = [{
+            "type": "text",
+            "target_jid": chat_jid,
+            "text": (
+                f"🍿 *{label}*\n"
+                f"කොහෙටද එවන්න ඕනෙ?\n\n"
+                f"1️⃣ *Inbox* (ඔයාටම කෙලින්ම)\n"
+                f"2️⃣ *Group* (FilmFeed ගෲප් වලට)"
+            ),
+        }]
+        va = await _voice_action(chat_jid, "ask_delivery", label)
+        if va:
+            acts.append(va)
+        return acts
+
+    PENDING_SESSIONS.pop(chat_jid, None)
+    return await _start_delivery(sess, chat_jid, target_groups)
+
+
+async def _start_delivery(sess: dict, chat_jid: str, target_groups: list) -> list:
+    chosen = sess["chosen"]
+    delivery = sess.get("delivery", "group")
+    dest_jids = [chat_jid] if (delivery == "inbox" or not target_groups) else list(target_groups)
+    asyncio.create_task(_bg_deliver(sess, chat_jid, dest_jids))
+
+    label = chosen["title"]
+    if sess.get("selected_episodes"):
+        eps = sess["selected_episodes"]
+        label = f"{chosen['title']} ({len(eps)} episode{'s' if len(eps) > 1 else ''})"
+
+    acts = [{"type": "text", "target_jid": chat_jid, "text": f"⏳ *{label}* download වෙනවා... ටික වෙලාවක් ඉන්න හරිද!"}]
+    va = await _voice_action(chat_jid, "downloading", label)
+    if va:
+        acts.append(va)
+    return acts
 
 
 async def handle_event(request: web.Request) -> web.Response:
     ev = await request.json()
     ev_type = ev.get("event_type", "message")
     chat_jid = ev.get("chat_jid", "")
-    sender_jid = ev.get("sender_jid", "")
     is_group = bool(ev.get("is_group", False))
     text = (ev.get("text") or "").strip()
     media_type = ev.get("media_type", "")
     media_path = ev.get("media_path", "")
     mime_type = ev.get("mime_type", "")
-    file_name = ev.get("file_name", "")
     target_groups = ev.get("target_groups") or []
 
     actions = []
@@ -32,30 +143,8 @@ async def handle_event(request: web.Request) -> web.Response:
         if ev_type == "poll_vote":
             return web.json_response({"actions": []})
 
-        # 1. NUMERIC / YES CONFIRMATION IN INBOX FOR PENDING MOVIE SEARCH (NO POLL NEEDED)
-        pending = PENDING_MOVIES.get(chat_jid)
-        if pending and not is_group and text:
-            low = text.lower().strip()
-            if low in ("cancel", "no", "epa", "නෑ", "එපා"):
-                PENDING_MOVIES.pop(chat_jid, None)
-                actions.append({"type": "text", "target_jid": chat_jid, "text": "හරි, ඒක cancel කළා!"})
-                return web.json_response({"actions": actions})
-            m_num = re.fullmatch(r"([1-5])", low)
-            if m_num:
-                idx = int(m_num.group(1)) - 1
-                if 0 <= idx < len(pending["candidates"]):
-                    chosen = pending["candidates"][idx]
-                    PENDING_MOVIES.pop(chat_jid, None)
-                    actions.extend(await process_movie_delivery(chosen, chat_jid, target_groups))
-                    return web.json_response({"actions": actions})
-            if low in ("ow", "yes", "ok", "hari", "eka", "ඔව්", "හරි", "1st", "first"):
-                chosen = pending["candidates"][0]
-                PENDING_MOVIES.pop(chat_jid, None)
-                actions.extend(await process_movie_delivery(chosen, chat_jid, target_groups))
-                return web.json_response({"actions": actions})
-
-        # 2. VOICE NOTE INPUT -> TRANSCRIBE SO STUDIO CAN ROUTE OR ANSWER
-        if media_type == "audio" and media_path and not text:
+        # Transcribe voice note in inbox if user spoke instead of typing
+        if media_type == "audio" and media_path and not text and not is_group:
             text = await asyncio.to_thread(
                 gs.analyze_and_chat,
                 "Transcribe this voice note accurately in Sinhala/English. Output ONLY the spoken words.",
@@ -64,169 +153,112 @@ async def handle_event(request: web.Request) -> web.Response:
             )
             print(f"[VoiceTranscript] {text}")
 
-        # 3. BUFFER ATTACHED IMAGES FOR MULTI-PHOTO PDF CREATOR (WITHOUT REPLYING/SPAMMING)
-        low_txt = (text or "").lower()
-        if media_type == "image" and media_path and not low_txt:
-            # Copy before Go cleans up temp file, in case user asks "pdf hadanna" next
-            os.makedirs("/tmp/wa_media", exist_ok=True)
-            fd, buf_p = tempfile.mkstemp(prefix="pdfbuf_", suffix=".jpg", dir="/tmp/wa_media")
-            os.close(fd)
-            shutil.copy2(media_path, buf_p)
-            PENDING_PDF_IMGS.setdefault(chat_jid, []).append(buf_p)
-            PENDING_PDF_IMGS[chat_jid] = PENDING_PDF_IMGS[chat_jid][-20:]
+        if not text:
             return web.json_response({"actions": []})
 
-        # 4. ZERO-MENU AI INTENT ROUTER (STRICTLY SELECTIVE — NO SPAM)
-        intent = await asyncio.to_thread(gs.detect_intent, text, media_type, file_name)
+        low = text.lower().strip()
+
+        # 1. CONTINUE ACTIVE CONVERSATIONAL SESSION IN INBOX
+        sess = PENDING_SESSIONS.get(chat_jid)
+        if sess and not is_group:
+            if low in ("cancel", "no", "epa", "නෑ", "එපා"):
+                PENDING_SESSIONS.pop(chat_jid, None)
+                return web.json_response({"actions": [{"type": "text", "target_jid": chat_jid, "text": "හරි, ඒක cancel කළා!"}]})
+
+            stage = sess.get("stage")
+
+            if stage == "pick_title":
+                m_num = re.fullmatch(r"([1-5])", low)
+                chosen = None
+                if m_num:
+                    idx = int(m_num.group(1)) - 1
+                    if 0 <= idx < len(sess["candidates"]):
+                        chosen = sess["candidates"][idx]
+                elif low in ("ow", "yes", "ok", "hari", "eka", "ඔව්", "හරි", "1st", "first"):
+                    chosen = sess["candidates"][0]
+
+                if chosen:
+                    sess["chosen"] = chosen
+                    actions.extend(await _advance_after_title(sess, chat_jid, target_groups))
+                    return web.json_response({"actions": actions})
+
+            elif stage == "pick_episodes":
+                if low in ("all", "okkoma", "ඔක්කොම"):
+                    sess["selected_episodes"] = sess["all_episodes"][:15]
+                    actions.extend(await _advance_after_title(sess, chat_jid, target_groups))
+                    return web.json_response({"actions": actions})
+                season, ep_start, ep_end = _parse_episode_spec(text)
+                if ep_start is not None or season is not None:
+                    filtered = mb.filter_episodes(sess["all_episodes"], season, ep_start, ep_end)
+                    if not filtered:
+                        return web.json_response({"actions": [{"type": "text", "target_jid": chat_jid, "text": "😔 ඒ Season/Episode එක හම්බුනේ නෑනේ — ආයෙ බලලා කියන්නකෝ!"}]})
+                    sess["season"] = season
+                    sess["ep_start"] = ep_start
+                    sess["ep_end"] = ep_end
+                    sess["selected_episodes"] = filtered[:15]
+                    actions.extend(await _advance_after_title(sess, chat_jid, target_groups))
+                    return web.json_response({"actions": actions})
+
+            elif stage == "pick_delivery":
+                if any(k in low for k in ("1", "inbox", "me", "mata", "මට", "ඉන්බොක්ස්")):
+                    sess["delivery"] = "inbox"
+                    PENDING_SESSIONS.pop(chat_jid, None)
+                    actions.extend(await _start_delivery(sess, chat_jid, target_groups))
+                    return web.json_response({"actions": actions})
+                if any(k in low for k in ("2", "group", "ගෲප්", "grp")):
+                    sess["delivery"] = "group"
+                    PENDING_SESSIONS.pop(chat_jid, None)
+                    actions.extend(await _start_delivery(sess, chat_jid, target_groups))
+                    return web.json_response({"actions": actions})
+
+        # 2. ZERO-SPAM INTENT ROUTING (MOVIES, TV SERIES, ANIME ONLY)
+        intent = await asyncio.to_thread(gs.detect_intent, text, media_type, "")
         act = intent.get("action", "ignore")
         print(f"[Intent] chat={chat_jid} group={is_group} action={act} data={intent}")
 
         if act == "ignore":
             return web.json_response({"actions": []})
 
-        # A. MOVIE / ANIME / SERIES REQUEST -> TEXT LIST + SWEET FEMALE VOICE NOTE (NO POLL)
         if act == "movie_request":
             query = (intent.get("query") or "").strip()
             if is_group:
-                actions.append({"type": "text", "target_jid": chat_jid, "text": "📥 ෆිල්ම් එක ගන්න මගේ inbox එකට නම එවන්නකෝ!"})
-                return web.json_response({"actions": actions})
-            if not query or query.lower() in ("movie", "film", "මූවි", "ෆිල්ම්"):
-                actions.append({"type": "text", "target_jid": chat_jid, "text": "🎬 ඔයාට ඕනෙ මොන ෆිල්ම් එකද? නම එවන්නකෝ — මම හොයලා දෙන්නම්!"})
-                return web.json_response({"actions": actions})
-            cands = await asyncio.to_thread(mb.search_movies, query, 4)
-            if not cands:
-                actions.append({"type": "text", "target_jid": chat_jid, "text": f"😔 '{query}' වලට ගැළපෙන ෆිල්ම් එකක් හම්බුනේ නෑනේ — නම ටිකක් වෙනස් කරලා බලමුද?"})
+                actions.append({"type": "text", "target_jid": chat_jid, "text": "📥 ෆිල්ම් එක හරි TV Series එක හරි ගන්න මගේ inbox එකට නම එවන්නකෝ!"})
                 return web.json_response({"actions": actions})
 
-            PENDING_MOVIES[chat_jid] = {"candidates": cands}
+            cands = await asyncio.to_thread(mb.search_movies, query or text, 5)
+            if not cands:
+                actions.append({"type": "text", "target_jid": chat_jid, "text": f"😔 '{query or text}' වලට ගැළපෙන movie/series එකක් හම්බුනේ නෑනේ — නම හරියටම එවලා බලමුද?"})
+                return web.json_response({"actions": actions})
+
+            new_sess = {
+                "stage": "pick_title",
+                "candidates": cands,
+                "season": intent.get("season"),
+                "ep_start": intent.get("ep_start"),
+                "ep_end": intent.get("ep_end"),
+                "delivery": intent.get("delivery") or "",
+                "quality": intent.get("quality") or "720p",
+            }
+            PENDING_SESSIONS[chat_jid] = new_sess
+
             num_emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣"]
-            lines = [f"{num_emojis[i]} *{c['title']}*" + (f" (⭐ {c['rating']})" if c.get("rating") else "") for i, c in enumerate(cands)]
+            lines = []
+            for i, c in enumerate(cands):
+                tag = " 📺" if c.get("is_series") else ""
+                rat = f" (⭐ {c['rating']})" if c.get("rating") else ""
+                lines.append(f"{num_emojis[i]} *{c['title']}*{tag}{rat}")
+
             list_msg = (
                 f"🎬 *FILMFEED MOVIE BOT* 🍿\n"
-                f"ඔයා හොයන්නෙ මේ ෆිල්ම් එකද? අංකය (*1*, *2*, ...) reply කරන්නකෝ:\n\n"
+                f"ඔයා හොයන්නෙ මේකෙන් කෝකද? අංකය (*1*, *2*, ...) reply කරන්නකෝ:\n\n"
                 + "\n".join(lines)
                 + "\n\n_(නැත්නම් cancel කියලා එවන්න)_"
             )
             actions.append({"type": "text", "target_jid": chat_jid, "text": list_msg})
-            try:
-                voice_prompt = (
-                    f"හලෝ, ඔයා හොයන්නෙ '{cands[0]['title']}' ෆිල්ම් එකද? "
-                    "මම එවපු ලැයිස්තුවෙන් අංක 1, 2 කියලා reply කරන්නකෝ — කිව්ව ගමන්ම මම ගෲප් එකට දාන්නම් හරිද!"
-                )
-                ogg = await asyncio.to_thread(gs.generate_tts_ogg, voice_prompt, "Leda")
-                actions.append({"type": "voice", "target_jid": chat_jid, "file_path": ogg})
-            except Exception as e:
-                print(f"[TTS] Note: {e}")
+            va = await _voice_action(chat_jid, "pick_movie", cands[0]["title"])
+            if va:
+                actions.append(va)
 
-        # B. AI LIVE SINHALA SUBTITLE TRANSLATOR (FILE OR MOVIE NAME)
-        elif act == "translate_sub":
-            if media_type == "document" and media_path and file_name.lower().endswith((".srt", ".vtt", ".ass", ".zip")):
-                out_srt = await asyncio.to_thread(gs.translate_subtitle_file, media_path)
-                actions.append({
-                    "type": "document",
-                    "target_jid": chat_jid,
-                    "file_path": out_srt,
-                    "file_name": os.path.basename(out_srt),
-                    "mime_type": "application/x-subrip",
-                    "caption": "✅ 100% Exact Timestamps එක්ක සිංහල Subtitle එක translate කළා! (FILMFEED MOVIE BOT)",
-                })
-            else:
-                q_sub = (intent.get("query") or text or "").strip()
-                if q_sub and len(q_sub) >= 2:
-                    out_srt = await asyncio.to_thread(gs.fetch_and_translate_movie_sub, q_sub)
-                    actions.append({
-                        "type": "document",
-                        "target_jid": chat_jid,
-                        "file_path": out_srt,
-                        "file_name": os.path.basename(out_srt),
-                        "mime_type": "application/x-subrip",
-                        "caption": f"✅ '{q_sub}' සිංහල Subtitle එක Exact Timestamps එක්ක translate කළා! (FILMFEED MOVIE BOT)",
-                    })
-                else:
-                    actions.append({"type": "text", "target_jid": chat_jid, "text": "🎬 `.srt`, `.vtt`, `.ass`, `.zip` file එකක් හරි Movie නමක් හරි එවන්නකෝ — සිංහලට translate කරලා දෙන්නම්!"})
-
-        # C. SINHALA UNICODE PDF CREATOR (MULTI-PHOTO OR NOTES)
-        elif act == "create_pdf":
-            imgs = list(PENDING_PDF_IMGS.pop(chat_jid, []))
-            if media_type == "image" and media_path:
-                imgs.append(media_path)
-            note_txt = re.sub(r"\b(pdf|make pdf|create pdf|hadanna|karanna)\b", "", text, flags=re.I).strip()
-            if not imgs and not note_txt:
-                actions.append({"type": "text", "target_jid": chat_jid, "text": "📄 PDF එක හදන්න ඕනෙ photos හරි notes ටික හරි එවන්නකෝ!"})
-                return web.json_response({"actions": actions})
-            pdf_path = await asyncio.to_thread(gs.create_unicode_pdf, note_txt, imgs)
-            for p in imgs:
-                if "pdfbuf_" in p and os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except Exception:
-                        pass
-            actions.append({
-                "type": "document",
-                "target_jid": chat_jid,
-                "file_path": pdf_path,
-                "file_name": "filmfeed_sinhala_doc.pdf",
-                "mime_type": "application/pdf",
-                "caption": "📄 FILMFEED MOVIE BOT — Sinhala Unicode PDF ready!",
-            })
-
-        # D. VIDEO MUTE
-        elif act == "video_mute" and media_type == "video" and media_path:
-            out_vid = await asyncio.to_thread(gs.mute_video, media_path)
-            actions.append({"type": "video", "target_jid": chat_jid, "file_path": out_vid, "caption": "🔇 Video audio muted! (FILMFEED MOVIE BOT)"})
-
-        # E. AI VIDEO DUBBING / VOICEOVER / RAP
-        elif act == "video_dub" and media_type == "video" and media_path:
-            script = await asyncio.to_thread(
-                gs.analyze_and_chat,
-                f"Write a short, fun spoken Sinhala voiceover or rap (2-4 sentences, no stage directions) matching this video & request: {intent.get('dub_prompt') or text}",
-                media_path,
-                mime_type or "video/mp4",
-            )
-            ogg = await asyncio.to_thread(gs.generate_tts_ogg, script, intent.get("voice") or "Leda")
-            dubbed = await asyncio.to_thread(gs.dub_video, media_path, ogg)
-            actions.append({"type": "video", "target_jid": chat_jid, "file_path": dubbed, "caption": "🎤 AI Voiceover Dubbed Video (FILMFEED MOVIE BOT)"})
-
-        # F. SMART YOUTUBE & MEME SOUND STUDIO
-        elif act == "sound_studio":
-            q = intent.get("sound_query") or text
-            mtype, out_file = await asyncio.to_thread(gs.sound_studio_merge, media_path, media_type, q)
-            actions.append({"type": mtype, "target_jid": chat_jid, "file_path": out_file, "caption": f"🎵 Sound Studio: {q}"})
-
-        # G. SOCIAL VIDEO / AUDIO DOWNLOADER (TIKTOK / YT / IG / FB / X)
-        elif act == "social_download" and intent.get("url"):
-            mtype, out_file = await asyncio.to_thread(gs.download_social, intent["url"], bool(intent.get("audio_only", False)))
-            actions.append({"type": mtype, "target_jid": chat_jid, "file_path": out_file, "file_name": os.path.basename(out_file), "caption": "📥 Downloaded via FILMFEED MOVIE BOT"})
-
-        # H. IMAGE / STICKER STUDIO
-        elif act == "image_edit":
-            img_prompt = intent.get("image_prompt") or text
-            wants_sticker = ("sticker" in low_txt) or ("ස්ටිකර්" in text) or (media_type == "sticker")
-            out_img = await asyncio.to_thread(
-                gs.generate_or_edit_image,
-                img_prompt,
-                media_path if media_type in ("image", "sticker") else "",
-            )
-            if wants_sticker:
-                webp_path = await asyncio.to_thread(gs.convert_to_webp_sticker, out_img)
-                actions.append({"type": "sticker", "target_jid": chat_jid, "file_path": webp_path})
-            else:
-                actions.append({"type": "image", "target_jid": chat_jid, "file_path": out_img, "caption": "🎨 FILMFEED MOVIE BOT — Image Studio"})
-
-        # I. VOICE REPLY / SINGING / RAP (OFFICIAL VOICES 18+)
-        elif act == "voice_reply":
-            reply_txt = await asyncio.to_thread(
-                gs.analyze_and_chat,
-                text,
-                media_path,
-                mime_type,
-                "You are FILMFEED MOVIE BOT's sweet female voice singer & AI assistant. If asked to sing, rap, or reply in voice, output ONLY crisp lyrical Sinhala/English lines ready to be spoken/sung aloud (max 5 lines).",
-            )
-            voice = intent.get("voice") or "Leda"
-            ogg = await asyncio.to_thread(gs.generate_tts_ogg, reply_txt, voice)
-            actions.append({"type": "voice", "target_jid": chat_jid, "file_path": ogg})
-
-        # J. EXPLICIT AI CHAT / VISION / PAST PAPERS / WEATHER / NEWS
         elif act == "chat":
             reply = await asyncio.to_thread(gs.analyze_and_chat, text, media_path, mime_type)
             if reply:
@@ -248,71 +280,143 @@ async def _push_go_action(action: dict):
                 raise RuntimeError(f"WhatsApp send failed ({resp.status}): {body[:300]}")
 
 
-async def _bg_deliver_movie(chosen: dict, requester_jid: str, target_groups: list):
-    dest_jids = target_groups if target_groups else [requester_jid]
+async def _send_to_all(dest_jids: list, action_builder):
+    errors = []
+    for gjid in dest_jids:
+        act = action_builder(gjid)
+        try:
+            await _push_go_action(act)
+        except Exception as e:
+            print(f"[SendAll] Failed for {gjid}: {e}")
+            errors.append(f"{gjid}: {e}")
+    if len(errors) == len(dest_jids):
+        raise RuntimeError("; ".join(errors))
+
+
+def _safe_rm(path: str):
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
+async def _bg_deliver(sess: dict, requester_jid: str, dest_jids: list):
+    chosen = sess["chosen"]
+    quality = sess.get("quality") or "720p"
+    episodes = sess.get("selected_episodes") or []
+    cleanup = []
+
     try:
-        dl = await asyncio.to_thread(mb.resolve_and_download, chosen, "720p")
-        year_line = f"📅 *Year:* {dl['year']}\n" if dl.get("year") else ""
-        rating_line = f"⭐ *Rating:* {dl['rating']}/10\n" if dl.get("rating") else ""
-        desc_line = f"\n📝 _{dl['description']}..._\n" if dl.get("description") else ""
-
-        detail_card = (
-            f"🎬 *FILMFEED MOVIE BOT • CINEMA RELEASE* 🍿\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"🔥 *{dl['title']}*\n"
-            f"🌟 *Quality:* {dl['quality']} • *Size:* {dl['size_text']}\n"
-            f"{rating_line}{year_line}"
-            f"⚡ *Audio / Sub:* Sinhala Subtitles Included\n"
-            f"━━━━━━━━━━━━━━━━━━━━"
-            f"{desc_line}\n"
-            f"🍿 _චිත්‍රපටය මේ දැන්ම සමූහය වෙත ලැබෙනු ඇත..._"
-        )
-
-        for gjid in dest_jids:
-            if dl.get("poster_card_path") and os.path.exists(dl["poster_card_path"]):
-                await _push_go_action({
-                    "type": "image",
-                    "target_jid": gjid,
-                    "file_path": dl["poster_card_path"],
-                    "caption": detail_card,
-                })
+        if episodes:
+            # TV Series / Anime Episode Range Delivery
+            ep_range_str = f"S{episodes[0]['season']:02d} E{episodes[0]['episode']:02d}" + (f"-E{episodes[-1]['episode']:02d}" if len(episodes) > 1 else "")
+            poster_card = await asyncio.to_thread(mb.build_series_poster_card, chosen)
+            if poster_card:
+                cleanup.append(poster_card)
+            detail_card = (
+                f"🎬 *FILMFEED MOVIE BOT • SERIES RELEASE* 🍿\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"📺 *{chosen['title']}*\n"
+                f"🎞️ *Episodes:* {ep_range_str} ({len(episodes)} files)\n"
+                f"⚡ *Audio / Sub:* Sinhala Subtitles Included\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"🍿 _Episodes ටික දැන් ලැබෙනු ඇත..._"
+            )
+            if poster_card and os.path.exists(poster_card):
+                await _send_to_all(dest_jids, lambda gjid: {"type": "image", "target_jid": gjid, "file_path": poster_card, "caption": detail_card})
             else:
-                await _push_go_action({"type": "text", "target_jid": gjid, "text": detail_card})
+                await _send_to_all(dest_jids, lambda gjid: {"type": "text", "target_jid": gjid, "text": detail_card})
 
-            await _push_go_action({
-                "type": "document",
-                "target_jid": gjid,
-                "file_path": dl["file_path"],
-                "file_name": dl["file_name"],
-                "mime_type": "video/mp4",
-                "caption": f"🎬 *{dl['title']}* ({dl['quality']})\n📥 *FILMFEED MOVIE BOT*",
-            })
+            sent_count = 0
+            for ep in episodes:
+                ep_cand = {
+                    "title": f"{chosen['title']} - S{ep['season']:02d}E{ep['episode']:02d}",
+                    "url": ep["url"],
+                    "source": ep.get("source") or chosen.get("source"),
+                    "poster": chosen.get("poster") or "",
+                    "year": chosen.get("year") or "",
+                    "rating": chosen.get("rating") or "",
+                    "is_episode": True,
+                }
+                dl = await asyncio.to_thread(mb.resolve_and_download, ep_cand, quality, "Member", "/tmp/wa_media", True)
+                cleanup.append(dl["file_path"])
+                await _send_to_all(
+                    dest_jids,
+                    lambda gjid, d=dl, e=ep: {
+                        "type": "document",
+                        "target_jid": gjid,
+                        "file_path": d["file_path"],
+                        "file_name": d["file_name"],
+                        "mime_type": "video/mp4",
+                        "caption": f"📺 *{chosen['title']}* • S{e['season']:02d}E{e['episode']:02d} ({d['quality']} • {d['size_text']})\n📥 *FILMFEED MOVIE BOT*",
+                    },
+                )
+                _safe_rm(dl["file_path"])
+                sent_count += 1
 
-        if dest_jids != [requester_jid]:
-            await _push_go_action({
-                "type": "text",
-                "target_jid": requester_jid,
-                "text": f"✅ *{dl['title']}* ගෲප් එකට ලස්සනට දැම්මා!",
-            })
+            if dest_jids != [requester_jid]:
+                await _push_go_action({"type": "text", "target_jid": requester_jid, "text": f"✅ *{chosen['title']}* ({ep_range_str}) ගෲප් ඔක්කොටම ලස්සනට දැම්මා!"})
+            else:
+                await _push_go_action({"type": "text", "target_jid": requester_jid, "text": f"✅ *{chosen['title']}* ({ep_range_str}) ඔක්කොම එව්වා හරිද!"})
+        else:
+            # Single Movie Delivery
+            dl = await asyncio.to_thread(mb.resolve_and_download, chosen, quality)
+            if dl.get("poster_card_path"):
+                cleanup.append(dl["poster_card_path"])
+            cleanup.append(dl["file_path"])
+
+            year_line = f"📅 *Year:* {dl['year']}\n" if dl.get("year") else ""
+            rating_line = f"⭐ *Rating:* {dl['rating']}/10\n" if dl.get("rating") else ""
+            desc_line = f"\n📝 _{dl['description']}..._\n" if dl.get("description") else ""
+
+            detail_card = (
+                f"🎬 *FILMFEED MOVIE BOT • CINEMA RELEASE* 🍿\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"🔥 *{dl['title']}*\n"
+                f"🌟 *Quality:* {dl['quality']} • *Size:* {dl['size_text']}\n"
+                f"{rating_line}{year_line}"
+                f"⚡ *Audio / Sub:* Sinhala Subtitles Included\n"
+                f"━━━━━━━━━━━━━━━━━━━━"
+                f"{desc_line}\n"
+                f"🍿 _චිත්‍රපටය මේ දැන්ම ලැබෙනු ඇත..._"
+            )
+
+            if dl.get("poster_card_path") and os.path.exists(dl["poster_card_path"]):
+                await _send_to_all(dest_jids, lambda gjid: {"type": "image", "target_jid": gjid, "file_path": dl["poster_card_path"], "caption": detail_card})
+            else:
+                await _send_to_all(dest_jids, lambda gjid: {"type": "text", "target_jid": gjid, "text": detail_card})
+
+            await _send_to_all(
+                dest_jids,
+                lambda gjid: {
+                    "type": "document",
+                    "target_jid": gjid,
+                    "file_path": dl["file_path"],
+                    "file_name": dl["file_name"],
+                    "mime_type": "video/mp4",
+                    "caption": f"🎬 *{dl['title']}* ({dl['quality']})\n📥 *FILMFEED MOVIE BOT*",
+                },
+            )
+
+            if dest_jids != [requester_jid]:
+                await _push_go_action({"type": "text", "target_jid": requester_jid, "text": f"✅ *{dl['title']}* ගෲප් ඔක්කොටම ලස්සනට දැම්මා!"})
+            else:
+                await _push_go_action({"type": "text", "target_jid": requester_jid, "text": f"✅ *{dl['title']}* ඔන්න ඔයාගේ inbox එකටම එව්වා!"})
+
     except Exception as e:
         print(f"[MovieDeliver] Error: {e}")
         try:
             await _push_go_action({
                 "type": "text",
                 "target_jid": requester_jid,
-                "text": f"😔 *{chosen['title']}* ගෲප් එකට දාන්න බැරි වුණානේ: {e}",
+                "text": f"😔 *{chosen['title']}* ගන්න බැරි වුණානේ: {e}",
             })
         except Exception as e2:
             print(f"[MovieDeliver] Notify error: {e2}")
-
-
-async def process_movie_delivery(chosen: dict, requester_jid: str, target_groups: list) -> list:
-    asyncio.create_task(_bg_deliver_movie(chosen, requester_jid, target_groups))
-    return [{
-        "type": "text",
-        "target_jid": requester_jid,
-        "text": f"⏳ *{chosen['title']}* download වෙනවා... ටික වෙලාවක් ඉන්න හරිද!",
-    }]
+    finally:
+        for p in cleanup:
+            _safe_rm(p)
 
 
 async def health(request: web.Request) -> web.Response:

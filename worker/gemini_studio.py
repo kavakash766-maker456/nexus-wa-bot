@@ -97,47 +97,28 @@ def analyze_and_chat(text: str, media_path: str = "", mime_type: str = "", syste
 
 def detect_intent(text: str, media_type: str = "", file_name: str = "") -> dict:
     low = (text or "").lower().strip()
-
-    # Fast deterministic routes (zero Gemini latency/quota)
-    if media_type == "document" and file_name.lower().endswith((".srt", ".vtt", ".ass", ".zip")):
-        return {"action": "translate_sub"}
-    if re.search(r"(?:\bsub(?:title|titles|s)?\b|සබ්|සබ්ටයිටල්)", low) and not re.search(r"\b(?:movie|film|ෆිල්ම්|මූවි)\b", low):
-        return {"action": "translate_sub", "query": text}
-
-    m_url = re.search(
-        r"https?://(?:www\.|vm\.|vt\.|m\.)?(?:tiktok\.com|youtube\.com|youtu\.be|instagram\.com|facebook\.com|fb\.watch|x\.com|twitter\.com|reddit\.com)/\S+",
-        text or "",
-        re.I,
-    )
-    if m_url:
-        audio_only = any(k in low for k in ("mp3", "audio", "song", "sindu", "සිංදු"))
-        return {"action": "social_download", "url": m_url.group(0), "audio_only": audio_only}
-
-    if not low and media_type not in ("audio",):
+    if not low:
         return {"action": "ignore"}
 
-    explicit_ai = bool(re.match(r"^(?:\.ai|/ai|!ai|@?filmfeed\b|@?nexus\b|@?bot\b)", low))
+    explicit_ai = bool(re.match(r"^(?:\.ai|/ai|!ai|@?filmfeed\b|@?bot\b)", low))
 
-    prompt = f"""Classify the WhatsApp message into ONE JSON object (no markdown).
+    prompt = f"""Classify this WhatsApp message for FILMFEED MOVIE BOT (Movies, TV Series & Anime bot).
 Message text: {json.dumps(text)}
-Attached media_type: {json.dumps(media_type)}
-Attached file_name: {json.dumps(file_name)}
 Explicitly addressed to AI/bot: {str(explicit_ai).lower()}
 
-Actions:
-- "movie_request": user asks for a movie or TV series (e.g. "inception deepan", "breaking bad S2 E1", "film ekak ona", "මට මේ මූවි එක දීපන්"). Extract "query" (just the movie/series name, or "" if no title was given yet), optional "quality".
-- "translate_sub": attached .srt/.vtt/.ass/.zip OR user asks to translate subtitles to Sinhala.
-- "create_pdf": user asks to convert attached photo(s) or text notes into a PDF.
-- "sound_studio": user wants to add meme/YouTube music/sound effect to a photo/sticker/video. Extract "sound_query".
-- "video_mute": user wants to mute/remove audio from attached video.
-- "video_dub": user wants AI voiceover/dubbing/singing/rap on attached video or audio. Extract "dub_prompt".
-- "social_download": message contains TikTok/Instagram/Facebook/YouTube/X/Reddit video link. Extract "url" and "audio_only" (bool).
-- "image_edit": user wants to generate a sticker/logo/image/poster or edit an attached photo/sticker. Extract "image_prompt".
-- "voice_reply": user asks for a voice note, singing, or rap. Extract "voice" (default "Leda").
-- "chat": ONLY when the user explicitly addresses the AI/bot (e.g. ".ai ...", "nexus ...", or directly asks the AI a clear question like weather, news, past papers, or photo/voice analysis).
-- "ignore": casual conversation, greetings ("hi", "ado", "mokada wenne", "kohomada"), random chatter, laughs, or random messages that are NOT requesting any bot feature above. Default to "ignore" when unsure!
+Rules:
+- "movie_request": user asks for a movie, TV series, drama, cartoon, or anime (e.g. "inception denna", "avengers movie eka one", "walking dead season 2 episode 5 idala 10 wenakam denna", "naruto ep 1-5", "breaking bad S2 E1").
+  Extract:
+  - "query": ONLY the clean movie/series/anime title (no words like "movie", "season", "episode", "denna", "eka", "inbox", "group").
+  - "season": integer or null (e.g. 2 if "season 2" or "S2").
+  - "ep_start": integer or null (e.g. 5 if "episode 5 idala 10 wenakam" or "E5-E10").
+  - "ep_end": integer or null (e.g. 10 if range given, else same as ep_start or null).
+  - "delivery": "inbox" if user says send to inbox/me, "group" if user says put in group, else "".
+  - "quality": "480p" / "720p" / "1080p" if specified, else "720p".
+- "chat": ONLY when explicitly addressed to ".ai", "/ai", "filmfeed", or asking how to request movies from the bot.
+- "ignore": casual conversation, greetings ("hi", "ado", "kohomada", "mokada wenne"), random chatter, stickers, links, or unrelated messages. Default to "ignore"!
 
-Return ONLY valid JSON: {{"action": "...", "query": "...", "quality": "720p", "url": "...", "audio_only": false, "sound_query": "...", "dub_prompt": "...", "image_prompt": "...", "voice": "Leda"}}"""
+Return ONLY valid JSON: {{"action": "...", "query": "...", "season": null, "ep_start": null, "ep_end": null, "delivery": "", "quality": "720p"}}"""
 
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -154,19 +135,75 @@ Return ONLY valid JSON: {{"action": "...", "query": "...", "quality": "720p", "u
     except Exception as e:
         print(f"[DetectIntent] fallback triggered: {e}")
 
-    # Keyword safety net if Gemini fails
-    if any(k in low for k in ("movie", "film", "මූවි", "ෆිල්ම්", "series", "episode")):
-        cleaned = re.sub(r"\b(movie|film|ekak|eka|deepan|danna|ona|one|mata|machan|pls|please|download)\b", "", low, flags=re.I).strip()
-        return {"action": "movie_request", "query": cleaned}
-    if any(k in low for k in ("sticker", "ස්ටිකර්", "logo", "poster", "generate image")):
-        return {"action": "image_edit", "image_prompt": text}
-    if "pdf" in low:
-        return {"action": "create_pdf"}
-    if "sub" in low or "subtitle" in low:
-        return {"action": "translate_sub"}
+    # Deterministic Sinhala/English movie/series fallback
+    if re.search(r"(?:\b(?:movie|film|series|anime|season|seson|episode|ep|s\d+\s*e\d+)\b|මූවි|ෆිල්ම්|සීසන්|එපිසෝඩ්)", low):
+        m_s = re.search(r"(?:season|seson|sesan|සීසන්|s)\s*(\d+)", low, re.I)
+        m_rng = re.search(r"(?:episode|ep|එපිසෝඩ්|e)?\s*(\d+)\s*(?:වෙනි.*?)?(?:idala|indala|to|-|ඉඳල|ඉදල)\s*(\d+)", low, re.I)
+        m_e = re.search(r"(?:episode|ep|එපිසෝඩ්|e)\s*(\d+)", low, re.I)
+        season = int(m_s.group(1)) if m_s else None
+        ep_start = int(m_rng.group(1)) if m_rng else (int(m_e.group(1)) if m_e else None)
+        ep_end = int(m_rng.group(2)) if m_rng else ep_start
+        delivery = "inbox" if "inbox" in low else ("group" if ("group" in low or "ගෲප්" in text) else "")
+        return {"action": "movie_request", "query": text, "season": season, "ep_start": ep_start, "ep_end": ep_end, "delivery": delivery, "quality": "720p"}
     if explicit_ai:
         return {"action": "chat"}
     return {"action": "ignore"}
+
+
+def generate_sweet_girl_voice(situation: str, context: str = "") -> str:
+    """Generate a fresh, spontaneous, sweet innocent Sri Lankan girl Sinhala line + Leda OGG voice note."""
+    import random
+    moods = [
+        "cheerful, sweet, and slightly playful",
+        "gentle, soft-spoken, and caring",
+        "warm, excited, and helpful",
+        "cute, shy, and polite",
+    ]
+    mood = random.choice(moods)
+    prompt = (
+        f"You are FILMFEED MOVIE BOT — a real, sweet, innocent Sri Lankan girl chatting on WhatsApp. "
+        f"Mood right now: {mood}. "
+        f"Write ONE short, natural, conversational spoken Sinhala voice message (1-2 sentences max) for this moment:\n"
+        f"Situation: {situation}\n"
+        f"Details: {context}\n\n"
+        f"Rules: NEVER say 'machan', 'bro', or robotic phrases. Sound spontaneous and alive, varying how you greet and phrase things every time. "
+        f"Do NOT include emojis, markdown, asterisks, or English explanations — output ONLY the spoken Sinhala words."
+    )
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.95, "topP": 0.95},
+    }
+    line = ""
+    try:
+        line = _extract_text(_post_gemini_fallback(payload, timeout=20))
+        line = re.sub(r"[*_`#🎬🍿✅⏳]+", "", line).strip()
+    except Exception as e:
+        print(f"[VoiceLine] fallback: {e}")
+
+    if not line:
+        fallbacks = {
+            "pick_movie": [
+                f"හලෝ, ඔයා හොයන්නෙ {context} ද? මම එවපු ලැයිස්තුවෙන් හරි අංකය කියන්නකෝ.",
+                f"ආයුබෝවන්, {context} ගැන නේද ඇහුවේ? ලැයිස්තුව බලලා අංකය එවන්න හරිද.",
+                f"හරි ලස්සන ෆිල්ම් එකක් නේද? මේ ලැයිස්තුවෙන් ඔයාට ඕනෙ අංකය reply කරන්නකෝ.",
+            ],
+            "ask_delivery": [
+                f"හරි, {context} රෙඩි කරන්නද? මේක ඔයාගේ inbox එකටම එවන්නද, නැත්නම් ගෲප් එකට දාන්නද?",
+                f"ඔයා තෝරපු {context} එක inbox එකට එවන්නද ගෲප් එකට දාන්නද කියලා කියන්නකෝ.",
+                f"ෂෝක්! මම {context} එක ඔයාට කෙලින්ම inbox එවන්නද නැත්නම් අපේ ගෲප් එකේ දාන්නද?",
+            ],
+            "ask_episodes": [
+                f"මේක TV series එකක්නේ, {context} වලින් ඔයාට ඕනෙ මොන season එකේ මොන episodes ටිකද කියන්නකෝ?",
+                f"හරි, {context} එකේ මොන season එකේ කීවෙනි episode එකේ ඉඳලා කීය වෙනකම්ද ඕනෙ?",
+            ],
+            "downloading": [
+                f"හරි, මම මේ දැන්ම {context} download කරලා එවන්නම්, පොඩ්ඩක් ඉන්න හරිද!",
+                f"ඔන්න මම {context} ගන්න පටන් ගත්තා, ටික වෙලාවකින් ලැබෙයි!",
+            ],
+        }
+        line = random.choice(fallbacks.get(situation, fallbacks["pick_movie"]))
+
+    return generate_tts_ogg(line, "Leda")
 
 
 def generate_tts_ogg(text: str, voice_name: str = "Leda", out_dir: str = "/tmp/wa_media") -> str:

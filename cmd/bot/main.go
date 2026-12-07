@@ -262,7 +262,6 @@ func executeAction(ctx context.Context, client *whatsmeow.Client, act worker.Out
 		if err != nil {
 			return err
 		}
-		defer os.Remove(act.FilePath)
 		up, err := client.Upload(ctx, data, whatsmeow.MediaAudio)
 		if err != nil {
 			return err
@@ -287,7 +286,6 @@ func executeAction(ctx context.Context, client *whatsmeow.Client, act worker.Out
 		if err != nil {
 			return err
 		}
-		defer os.Remove(act.FilePath)
 		up, err := client.Upload(ctx, data, whatsmeow.MediaImage)
 		if err != nil {
 			return err
@@ -312,7 +310,6 @@ func executeAction(ctx context.Context, client *whatsmeow.Client, act worker.Out
 		if err != nil {
 			return err
 		}
-		defer os.Remove(act.FilePath)
 		up, err := client.Upload(ctx, data, whatsmeow.MediaImage)
 		if err != nil {
 			return err
@@ -336,7 +333,6 @@ func executeAction(ctx context.Context, client *whatsmeow.Client, act worker.Out
 		if err != nil {
 			return err
 		}
-		defer os.Remove(act.FilePath)
 		up, err := client.Upload(ctx, data, whatsmeow.MediaVideo)
 		if err != nil {
 			return err
@@ -361,7 +357,6 @@ func executeAction(ctx context.Context, client *whatsmeow.Client, act worker.Out
 		if err != nil {
 			return err
 		}
-		defer os.Remove(act.FilePath)
 		up, err := client.Upload(ctx, data, whatsmeow.MediaDocument)
 		if err != nil {
 			return err

@@ -1,4 +1,4 @@
-import hashlib
+from difflib import SequenceMatcher
 import os
 import re
 import sys
@@ -15,14 +15,49 @@ import sinhalasub_resolver as ssub
 import poster_styler
 
 
-def search_movies(query: str, limit: int = 4):
-    """Search CineSubz, Anime, SinhalaSub, and Baiscopes and return deduplicated candidates with metadata."""
-    clean_q = re.sub(r"\b(movie|movies|film|films|eka|ekak|denna|deepan|danna|ona|one|mata|please|pls|download|sinhala|subtitles|subtitle|sub)\b", " ", query, flags=re.I)
-    clean_q = re.sub(r"[මූවිෆිල්ම්එකදෙන්නඕනෙ]+", " ", clean_q).strip()
-    clean_q = re.sub(r"\s+", " ", clean_q).strip()
-    if len(clean_q) >= 2:
-        query = clean_q
+def _clean_search_query(query: str) -> str:
+    q = re.sub(
+        r"\b(movie|movies|film|films|tv\s*series|series|anime|season|seson|sesan|episode|ep|episodes|eka|ekak|eke|denna|deepan|danna|ona|one|mata|inbox|group|ewanna|ewannada|wenakam|idala|idalaa|indala|sinhala|subtitles|subtitle|sub|s\d+\s*e\d+|s\d+)\b",
+        " ",
+        query or "",
+        flags=re.I,
+    )
+    q = re.sub(r"[මූවිෆිල්ම්එකදෙන්නඕනෙසීසන්එපිසෝඩ්ඉඳලඉදලවෙනකම්ගෲප්ඉන්බොක්ස්]+", " ", q)
+    q = re.sub(r"\b\d+\b", " ", q)
+    q = re.sub(r"\s+", " ", q).strip()
+    return q if len(q) >= 2 else (query or "").strip()
 
+
+def _score_title(query: str, title: str) -> float:
+    q_clean = re.sub(r"[^a-z0-9\s]", " ", query.lower()).strip()
+    t_base = re.sub(r"\(\d{4}\).*$", "", title, flags=re.I)
+    t_base = re.sub(r"(sinhala subtitles|with sinhala subtitles|tv series|complete|s\d+.*$)", "", t_base, flags=re.I)
+    t_clean = re.sub(r"[^a-z0-9\s]", " ", t_base.lower()).strip()
+    if not q_clean or not t_clean:
+        return 0.0
+
+    q_tokens = [w for w in q_clean.split() if len(w) > 1] or q_clean.split()
+    t_tokens = set(t_clean.split())
+    if not q_tokens:
+        return 0.0
+
+    matched = sum(1 for tok in q_tokens if tok in t_tokens)
+    if matched == 0:
+        # Substring fallback
+        if q_clean in t_clean:
+            matched = len(q_tokens)
+        else:
+            return 0.0
+
+    token_ratio = matched / len(q_tokens)
+    seq_ratio = SequenceMatcher(None, q_clean, t_clean).ratio()
+    exact_bonus = 1.5 if q_clean == t_clean else (0.7 if t_clean.startswith(q_clean) else 0.0)
+    return token_ratio * 3.0 + seq_ratio * 2.0 + exact_bonus
+
+
+def search_movies(query: str, limit: int = 5):
+    """Search CineSubz, SinhalaSub, Baiscopes, and Anime and rank strictly by relevance."""
+    clean_q = _clean_search_query(query)
     results = []
     seen = set()
 
@@ -31,13 +66,17 @@ def search_movies(query: str, limit: int = 4):
         url = (item.get("url") or "").strip()
         if not title or not url or url in seen or title.lower() == "movie":
             return
+        score = _score_title(clean_q, title)
+        if score <= 0.0:
+            return
         seen.add(url)
+        item["score"] = score
         results.append(item)
 
-    # 1. CineSubz Scraper (Primary)
+    # 1. CineSubz Scraper
     try:
         scraper = CineSubzScraper()
-        for h in (scraper.search(query) or []):
+        for h in (scraper.search(clean_q) or []):
             _add({
                 "title": h.get("title") or "",
                 "url": h.get("url") or "",
@@ -45,30 +84,14 @@ def search_movies(query: str, limit: int = 4):
                 "poster": h.get("poster") or "",
                 "year": h.get("year") or "",
                 "rating": h.get("rating") or "",
-                "is_series": bool(h.get("is_series", False)),
+                "is_series": bool(h.get("is_series", False)) or "/tvshows/" in (h.get("url") or ""),
             })
     except Exception as e:
         print(f"[MovieSearch] CineSubz note: {e}")
 
-    # 2. Anime Scraper (when query matches anime or CineSubz has few hits)
+    # 2. SinhalaSub Scraper
     try:
-        if len(results) < limit or any(k in query.lower() for k in ("anime", "naruto", "one piece", "bleach", "jujutsu", "demon slayer", "attack on titan", "dragon ball", "solo leveling")):
-            for h in (anime_res.search_anime(query) or []):
-                _add({
-                    "title": h.get("title") or "",
-                    "url": h.get("url") or h.get("slug") or "",
-                    "source": "anime",
-                    "poster": h.get("poster") or h.get("coverImage") or "",
-                    "year": str(h.get("year") or ""),
-                    "rating": h.get("rating") or "",
-                    "is_series": True,
-                })
-    except Exception as e:
-        print(f"[MovieSearch] Anime note: {e}")
-
-    # 3. SinhalaSub Scraper
-    try:
-        for h in (ssub.search_sinhalasub(query) or []):
+        for h in (ssub.search_sinhalasub(clean_q) or []):
             _add({
                 "title": h.get("title") or "",
                 "url": h.get("url") or "",
@@ -76,13 +99,14 @@ def search_movies(query: str, limit: int = 4):
                 "poster": h.get("poster") or "",
                 "year": "",
                 "rating": "",
+                "is_series": "/tvshows/" in (h.get("url") or ""),
             })
     except Exception as e:
         print(f"[MovieSearch] SinhalaSub note: {e}")
 
-    # 4. Baiscopes Scraper
+    # 3. Baiscopes Scraper
     try:
-        for h in (legacy_resolver.search_baiscopes(query) or []):
+        for h in (legacy_resolver.search_baiscopes(clean_q) or []):
             _add({
                 "title": h.get("title") or "",
                 "url": h.get("url") or "",
@@ -90,19 +114,91 @@ def search_movies(query: str, limit: int = 4):
                 "poster": h.get("poster") or "",
                 "year": "",
                 "rating": "",
+                "is_series": "/tvshows/" in (h.get("url") or "") or "season" in (h.get("title") or "").lower(),
             })
     except Exception as e:
         print(f"[MovieSearch] Baiscopes note: {e}")
 
+    # 4. Anime Scraper
+    try:
+        for h in (anime_res.search_anime(clean_q) or []):
+            _add({
+                "title": h.get("title") or "",
+                "url": h.get("url") or h.get("slug") or "",
+                "source": "anime",
+                "poster": h.get("poster") or h.get("coverImage") or "",
+                "year": str(h.get("year") or ""),
+                "rating": h.get("rating") or "",
+                "is_series": True,
+            })
+    except Exception as e:
+        print(f"[MovieSearch] Anime note: {e}")
+
+    results.sort(key=lambda x: x.get("score", 0.0), reverse=True)
     return results[:limit]
 
 
-def poll_option_hash(option_text: str) -> str:
-    return hashlib.sha256(option_text.encode("utf-8")).hexdigest()
+def get_series_episodes(candidate: dict) -> list:
+    """Fetch normalized episode list [{season, episode, title, url, source}] for a TV/Anime series."""
+    url = candidate.get("url") or ""
+    source = candidate.get("source") or ""
+    eps = []
+
+    if source == "anime":
+        data = anime_res.get_series_episodes(url) or {}
+        for i, ep in enumerate(data.get("episodes") or [], 1):
+            eps.append({
+                "season": int(ep.get("season") or 1),
+                "episode": int(ep.get("episode") or ep.get("number") or i),
+                "title": ep.get("title") or f"Episode {i}",
+                "url": ep.get("url") or ep.get("slug") or "",
+                "source": "anime",
+            })
+    elif source == "sinhalasub" or "sinhalasub" in url:
+        data = ssub.get_sinhalasub_series_episodes(url) or {}
+        for i, ep in enumerate(data.get("episodes") or [], 1):
+            eps.append({
+                "season": int(ep.get("season") or 1),
+                "episode": int(ep.get("episode") or i),
+                "title": ep.get("title") or f"Episode {i}",
+                "url": ep.get("url") or "",
+                "source": "sinhalasub",
+            })
+    else:
+        scraper = CineSubzScraper()
+        m = scraper.get_movie(url, resolve_downloads=False) or {}
+        if m.get("poster") and not str(m.get("poster")).startswith("data:"):
+            candidate["poster"] = m["poster"]
+        for i, ep in enumerate(m.get("episodes") or [], 1):
+            eps.append({
+                "season": int(ep.get("season") or 1),
+                "episode": int(ep.get("episode") or i),
+                "title": ep.get("title") or f"Episode {i}",
+                "url": ep.get("url") or "",
+                "source": "cinesubz",
+            })
+    return eps
+
+
+def filter_episodes(episodes: list, season: int = None, ep_start: int = None, ep_end: int = None) -> list:
+    if not episodes:
+        return []
+    filtered = episodes
+    if season:
+        s_eps = [e for e in filtered if int(e.get("season") or 1) == int(season)]
+        if s_eps:
+            filtered = s_eps
+    if ep_start is not None:
+        end = ep_end if ep_end is not None else ep_start
+        if end < ep_start:
+            end = ep_start
+        r_eps = [e for e in filtered if ep_start <= int(e.get("episode") or 0) <= end]
+        return r_eps
+    return filtered
 
 
 def _download_poster(poster_url: str, out_dir: str) -> str:
-    if not poster_url:
+    if not poster_url or poster_url.startswith("data:"):
         return ""
     try:
         r = requests.get(poster_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
@@ -115,6 +211,11 @@ def _download_poster(poster_url: str, out_dir: str) -> str:
     except Exception as e:
         print(f"[PosterDL] Note: {e}")
     return ""
+
+
+def build_series_poster_card(candidate: dict, requester_name: str = "Member", out_dir: str = "/tmp/wa_media") -> str:
+    os.makedirs(out_dir, exist_ok=True)
+    return _build_branded_poster(candidate, {}, requester_name, out_dir)
 
 
 def _build_branded_poster(candidate: dict, resolved: dict, requester_name: str, out_dir: str) -> str:
@@ -144,7 +245,15 @@ def _build_branded_poster(candidate: dict, resolved: dict, requester_name: str, 
         rating=candidate.get("rating"),
         quality=resolved.get("quality") or "720p",
     )
-    return out_card if ok and os.path.exists(out_card) else raw_poster
+    if ok and os.path.exists(out_card):
+        for tmp in (raw_poster, raw_backdrop):
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+        return out_card
+    return raw_poster
 
 
 def _download_verified_video(dl_url: str, dest: str, referer: str = ""):
@@ -160,7 +269,6 @@ def _download_verified_video(dl_url: str, dest: str, referer: str = ""):
         except Exception as e:
             print(f"[MovieDL] gdown note: {e}")
 
-    # Try 8-thread parallel fast_downloader first for R2 / Pixeldrain / CDN speed
     try:
         import fast_downloader
         ok = fast_downloader.parallel_download(dl_url, dest, num_threads=8)
@@ -198,34 +306,30 @@ def _download_verified_video(dl_url: str, dest: str, referer: str = ""):
         raise RuntimeError(f"Downloaded file too small ({size_bytes} bytes) — broken mirror")
 
 
-def resolve_and_download(candidate: dict, quality: str = "720p", requester_name: str = "Member", out_dir: str = "/tmp/wa_media"):
+def resolve_and_download(candidate: dict, quality: str = "720p", requester_name: str = "Member", out_dir: str = "/tmp/wa_media", skip_poster: bool = False):
     os.makedirs(out_dir, exist_ok=True)
     url = candidate["url"]
     source = candidate.get("source", "")
     resolved = None
 
     if source == "anime":
-        series = anime_res.get_series_episodes(url)
-        eps = (series or {}).get("episodes") or []
-        if eps:
-            ep_res = anime_res.resolve_episode_mp4(eps[0].get("url") or eps[0].get("slug"), quality_pref=quality)
-            if ep_res and ep_res.get("direct_url"):
-                resolved = {
-                    "success": True,
-                    "title": f"{candidate['title']} - Ep 1",
-                    "poster": candidate.get("poster") or "",
-                    "year": candidate.get("year") or "",
-                    "quality": ep_res.get("quality") or quality,
-                    "direct_url": ep_res["direct_url"],
-                    "referer": ep_res.get("referer") or "",
-                }
+        ep_res = anime_res.resolve_episode_mp4(url, quality_pref=quality)
+        if ep_res and ep_res.get("direct_url"):
+            resolved = {
+                "success": True,
+                "title": candidate["title"],
+                "poster": candidate.get("poster") or "",
+                "year": candidate.get("year") or "",
+                "quality": ep_res.get("quality") or quality,
+                "direct_url": ep_res["direct_url"],
+                "referer": ep_res.get("referer") or "",
+            }
     elif source == "sinhalasub" or "sinhalasub" in url:
         resolved = ssub.resolve_sinhalasub_movie(url, requested_quality=quality)
     elif source == "baiscopes" or "baiscopes" in url:
         resolved = legacy_resolver.resolve_baiscopes_movie(url, requested_quality=quality)
     else:
         resolved = legacy_resolver.resolve_cinesubz_with_scraper(url, requested_quality=quality)
-        # Skip Telegram-only links and oversized (>1.25 GB) files for fast reliable WhatsApp upload
         if resolved and resolved.get("is_telegram"):
             resolved = None
         if resolved and resolved.get("direct_url") and quality != "480p":
@@ -237,7 +341,7 @@ def resolve_and_download(candidate: dict, quality: str = "720p", requester_name:
                 if fb_480 and fb_480.get("direct_url") and not fb_480.get("is_telegram"):
                     resolved = fb_480
 
-    if not resolved or not resolved.get("direct_url"):
+    if (not resolved or not resolved.get("direct_url")) and not candidate.get("is_episode"):
         print(f"[MovieBridge] Primary source failed for {candidate['title']}, trying fallback_search_movie...")
         fb = legacy_resolver.fallback_search_movie(candidate["title"], requested_quality=quality)
         if fb and fb.get("direct_url"):
@@ -247,7 +351,7 @@ def resolve_and_download(candidate: dict, quality: str = "720p", requester_name:
         raise RuntimeError(f"Could not find a working direct download link for {candidate['title']}")
 
     dl_url = resolved["direct_url"]
-    clean_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", resolved.get("title") or candidate["title"]).strip("_")[:60]
+    clean_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", resolved.get("title") or candidate["title"]).strip("_")[:65]
     filename = resolved.get("filename") or f"{clean_name}.mp4"
     if not filename.lower().endswith((".mp4", ".mkv")):
         filename += ".mp4"
@@ -260,7 +364,7 @@ def resolve_and_download(candidate: dict, quality: str = "720p", requester_name:
     size_mb = round(actual_bytes / (1024 * 1024))
     size_text = resolved.get("size_text") or (f"{size_mb} MB" if size_mb > 0 else quality)
 
-    poster_card_path = _build_branded_poster(candidate, resolved, requester_name, out_dir)
+    poster_card_path = "" if skip_poster else _build_branded_poster(candidate, resolved, requester_name, out_dir)
 
     return {
         "file_path": dest,
