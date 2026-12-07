@@ -162,7 +162,7 @@ def unwrap_dotflix(url: str) -> str:
                 return m_g.group(1)
     except Exception:
         pass
-    return url
+    return ""
 
 
 def resolve_sinhalasub_movie(movie_url: str, requested_quality: str = None) -> dict:

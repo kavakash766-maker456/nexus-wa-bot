@@ -46,8 +46,8 @@ jobs:
 
       - name: Install Python Studio Dependencies
         run: |
-          pip install --no-cache-dir -U -r worker/requirements.txt yt-dlp
-          npm --prefix worker/resolvers install --no-save protobufjs
+          pip install --no-cache-dir -U -r worker/requirements.txt "yt-dlp[default]"
+          npm --prefix worker/resolvers install --no-save axios crypto-js protobufjs
 
       - name: Build Go whatsmeow Native Binary
         run: |

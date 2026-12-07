@@ -163,7 +163,7 @@ def _download_verified_video(dl_url: str, dest: str, referer: str = ""):
     # Try 8-thread parallel fast_downloader first for R2 / Pixeldrain / CDN speed
     try:
         import fast_downloader
-        ok = fast_downloader.fast_download(dl_url, dest, referer=referer or None)
+        ok = fast_downloader.parallel_download(dl_url, dest, num_threads=8)
         if ok and os.path.exists(dest) and os.path.getsize(dest) >= 512 * 1024:
             with open(dest, "rb") as f:
                 head = f.read(64).lstrip().lower()

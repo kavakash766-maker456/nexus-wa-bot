@@ -249,22 +249,71 @@ def generate_or_edit_image(prompt: str, input_image_path: str = "", out_dir: str
             im.convert("RGBA").save(img_path, "PNG")
         return img_path
 
-    # Fallback 2: Free zero-quota Pollinations AI image generation (translate non-ASCII prompt to English first)
+    # Fallback 2: Translate prompt to clean English keywords once for external image generators
     en_prompt = prompt
     try:
         en_prompt = analyze_and_chat(
-            f"Translate/expand this image request into a vivid 15-word English image-generation prompt (output ONLY the English prompt): {prompt}"
+            f"Translate/expand this image request into a vivid 10-word English image prompt (output ONLY the English prompt): {prompt}"
         ) or prompt
     except Exception:
         pass
-    import urllib.parse, requests
-    url = f"https://image.pollinations.ai/prompt/{urllib.parse.quote(en_prompt[:300])}?width=1024&height=1024&nologo=true"
-    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=45)
-    r.raise_for_status()
-    fd, img_path = tempfile.mkstemp(prefix="img_gen_", suffix=".jpg", dir=out_dir)
+    import urllib.parse, requests, time as _t
+
+    # Fallback 2A: Pollinations (may return 402 on cloud datacenter IPs)
+    try:
+        url = f"https://image.pollinations.ai/prompt/{urllib.parse.quote(en_prompt[:250])}?width=768&height=768&nologo=true"
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        if r.status_code == 200 and len(r.content) > 2048 and "image" in (r.headers.get("Content-Type") or "image"):
+            fd, img_path = tempfile.mkstemp(prefix="img_pol_", suffix=".jpg", dir=out_dir)
+            os.close(fd)
+            with open(img_path, "wb") as f:
+                f.write(r.content)
+            return img_path
+    except Exception as e:
+        print(f"[ImageGen] Pollinations note: {e}")
+
+    # Fallback 2B: AI Horde (free anonymous Stable Diffusion cluster, works on Azure CI)
+    try:
+        sub = requests.post(
+            "https://stablehorde.net/api/v2/generate/async",
+            headers={"apikey": "0000000000", "Client-Agent": "FilmFeedBot:1.0:dev"},
+            json={"prompt": en_prompt[:300], "params": {"width": 512, "height": 512, "steps": 20}, "nsfw": False},
+            timeout=15,
+        )
+        if sub.status_code in (200, 202):
+            job_id = sub.json().get("id")
+            if job_id:
+                for _ in range(18):
+                    _t.sleep(2.5)
+                    st = requests.get(f"https://stablehorde.net/api/v2/generate/status/{job_id}", timeout=20).json()
+                    if st.get("done") and st.get("generations"):
+                        img_u = st["generations"][0].get("img")
+                        if img_u:
+                            ir = requests.get(img_u, timeout=25)
+                            if ir.status_code == 200 and len(ir.content) > 2048:
+                                fd, img_path = tempfile.mkstemp(prefix="img_horde_", suffix=".webp", dir=out_dir)
+                                os.close(fd)
+                                with open(img_path, "wb") as f:
+                                    f.write(ir.content)
+                                return img_path
+                        break
+    except Exception as e:
+        print(f"[ImageGen] AI Horde note: {e}")
+
+    # Fallback 2C: Wallhaven HD art/photo search
+    kw = re.sub(r"\b(sticker|png|image|photo|create|make|a|an|the|cute|wearing)\b", " ", en_prompt, flags=re.I).strip() or en_prompt
+    rw = requests.get(f"https://wallhaven.cc/api/v1/search?q={urllib.parse.quote(kw[:80])}", headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+    rw.raise_for_status()
+    items = rw.json().get("data") or []
+    if not items:
+        raise RuntimeError("No image generated from fallback providers")
+    img_url = items[0]["path"]
+    ir = requests.get(img_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
+    ir.raise_for_status()
+    fd, img_path = tempfile.mkstemp(prefix="img_wh_", suffix=".jpg", dir=out_dir)
     os.close(fd)
     with open(img_path, "wb") as f:
-        f.write(r.content)
+        f.write(ir.content)
     return img_path
 
 
@@ -422,19 +471,38 @@ def dub_video(video_path: str, voice_ogg_path: str, out_dir: str = "/tmp/wa_medi
     return out_path
 
 
+def _run_ytdlp(args: list):
+    import sys as _sys
+    last_err = ""
+    for js_args in (["--js-runtimes", "node"], []):
+        for client_args in (
+            ["--extractor-args", "youtube:player_client=android_vr,android,web"],
+            ["--extractor-args", "youtube:player_client=tv,web_embedded"],
+            [],
+        ):
+            cmd = [_sys.executable, "-m", "yt_dlp", "--no-check-certificates", "--geo-bypass", "--no-playlist"] + js_args + client_args + args
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            if p.returncode == 0:
+                return
+            last_err = (p.stderr or p.stdout or "").strip()[-350:]
+            if "unrecognized arguments: --js-runtimes" in last_err:
+                break
+    raise RuntimeError(f"yt-dlp failed: {last_err}")
+
+
 def sound_studio_merge(media_path: str, media_type: str, sound_query: str, out_dir: str = "/tmp/wa_media") -> tuple:
     os.makedirs(out_dir, exist_ok=True)
     fd, aud_path = tempfile.mkstemp(prefix="yt_sfx_", suffix=".m4a", dir=out_dir)
     os.close(fd)
     os.remove(aud_path)
-    yt_base = ["yt-dlp", "--no-check-certificates", "--extractor-args", "youtube:player_client=android,ios,mweb", "-f", "bestaudio/best", "-x", "--audio-format", "m4a"]
+    yt_base = ["-f", "bestaudio/best", "-x", "--audio-format", "m4a"]
     try:
-        subprocess.run(yt_base + ["--download-sections", "*0:00-0:15", "-o", aud_path, f"ytsearch1:{sound_query}"], check=True, capture_output=True)
+        _run_ytdlp(yt_base + ["--download-sections", "*0:00-0:15", "-o", aud_path, f"ytsearch1:{sound_query}"])
     except Exception:
         fd_tmp, full_aud = tempfile.mkstemp(prefix="yt_full_", suffix=".m4a", dir=out_dir)
         os.close(fd_tmp)
         os.remove(full_aud)
-        subprocess.run(yt_base + ["-o", full_aud, f"ytsearch1:{sound_query}"], check=True, capture_output=True)
+        _run_ytdlp(yt_base + ["-o", full_aud, f"ytsearch1:{sound_query}"])
         dl_files = sorted([os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.startswith(os.path.basename(full_aud).split(".")[0])], key=os.path.getmtime, reverse=True)
         subprocess.run(["ffmpeg", "-y", "-i", dl_files[0], "-t", "15", "-c", "copy", aud_path], check=True, capture_output=True)
 
@@ -480,15 +548,10 @@ def download_social(url: str, audio_only: bool = False, out_dir: str = "/tmp/wa_
     os.makedirs(out_dir, exist_ok=True)
     tag = f"dl_{os.getpid()}_{abs(hash(url)) % 100000}"
     tmpl = os.path.join(out_dir, f"{tag}.%(ext)s")
-    common = ["yt-dlp", "--no-check-certificates", "--geo-bypass", "--no-playlist", "--extractor-args", "youtube:player_client=android,ios,mweb"]
     if audio_only:
-        subprocess.run(common + ["-x", "--audio-format", "mp3", "-o", tmpl, url], check=True, capture_output=True)
+        _run_ytdlp(["-x", "--audio-format", "mp3", "-o", tmpl, url])
         files = sorted([os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.startswith(tag)], key=os.path.getmtime, reverse=True)
         return "document", files[0]
-    subprocess.run(
-        common + ["-f", "best[ext=mp4][filesize<60M]/bv*[filesize<60M]+ba/best[ext=mp4]/b", "--merge-output-format", "mp4", "-o", tmpl, url],
-        check=True,
-        capture_output=True,
-    )
+    _run_ytdlp(["-f", "best[ext=mp4][filesize<60M]/bv*[filesize<60M]+ba/best[ext=mp4]/b", "--merge-output-format", "mp4", "-o", tmpl, url])
     files = sorted([os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.startswith(tag)], key=os.path.getmtime, reverse=True)
     return "video", files[0]
