@@ -46,7 +46,7 @@ jobs:
 
       - name: Install Python Studio Dependencies
         run: |
-          pip install --no-cache-dir -r worker/requirements.txt
+          pip install --no-cache-dir -U -r worker/requirements.txt yt-dlp
           npm --prefix worker/resolvers install --no-save protobufjs
 
       - name: Build Go whatsmeow Native Binary

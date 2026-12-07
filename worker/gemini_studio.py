@@ -49,7 +49,7 @@ def _post_gemini(model: str, payload: dict, timeout: int = 120) -> dict:
 
 def _post_gemini_fallback(payload: dict, timeout: int = 45) -> dict:
     models = []
-    for m in (CHAT_MODEL, "gemini-2.5-flash", "gemini-3.8-flash"):
+    for m in (CHAT_MODEL, "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-4-hydrogen", "gemini-3.8-flash"):
         if m and m not in models:
             models.append(m)
     last_err = None
@@ -101,6 +101,8 @@ def detect_intent(text: str, media_type: str = "", file_name: str = "") -> dict:
     # Fast deterministic routes (zero Gemini latency/quota)
     if media_type == "document" and file_name.lower().endswith((".srt", ".vtt", ".ass", ".zip")):
         return {"action": "translate_sub"}
+    if re.search(r"(?:\bsub(?:title|titles|s)?\b|සබ්|සබ්ටයිටල්)", low) and not re.search(r"\b(?:movie|film|ෆිල්ම්|මූවි)\b", low):
+        return {"action": "translate_sub", "query": text}
 
     m_url = re.search(
         r"https?://(?:www\.|vm\.|vt\.|m\.)?(?:tiktok\.com|youtube\.com|youtu\.be|instagram\.com|facebook\.com|fb\.watch|x\.com|twitter\.com|reddit\.com)/\S+",
@@ -224,16 +226,89 @@ def generate_or_edit_image(prompt: str, input_image_path: str = "", out_dir: str
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]},
     }
-    res = _post_gemini(IMAGE_MODEL, payload, timeout=120)
-    for p in (res.get("candidates") or [{}])[0].get("content", {}).get("parts", []):
-        inline = p.get("inlineData") or {}
-        if inline.get("data"):
-            fd, img_path = tempfile.mkstemp(prefix="img_", suffix=".png", dir=out_dir)
-            os.close(fd)
-            with open(img_path, "wb") as f:
-                f.write(base64.b64decode(inline["data"]))
-            return img_path
-    raise RuntimeError("Image model did not return an image.")
+    for m in (IMAGE_MODEL, "gemini-2.0-flash-exp-image-generation"):
+        try:
+            res = _post_gemini(m, payload, timeout=90)
+            for p in (res.get("candidates") or [{}])[0].get("content", {}).get("parts", []):
+                inline = p.get("inlineData") or {}
+                if inline.get("data"):
+                    fd, img_path = tempfile.mkstemp(prefix="img_", suffix=".png", dir=out_dir)
+                    os.close(fd)
+                    with open(img_path, "wb") as f:
+                        f.write(base64.b64decode(inline["data"]))
+                    return img_path
+        except Exception as e:
+            print(f"[ImageGen] {m} fallback: {e}")
+
+    # Fallback 1: If user attached a photo/sticker, return cleanly prepared image for sticker/edit
+    if input_image_path and os.path.exists(input_image_path):
+        from PIL import Image
+        fd, img_path = tempfile.mkstemp(prefix="img_edit_", suffix=".png", dir=out_dir)
+        os.close(fd)
+        with Image.open(input_image_path) as im:
+            im.convert("RGBA").save(img_path, "PNG")
+        return img_path
+
+    # Fallback 2: Free zero-quota Pollinations AI image generation (translate non-ASCII prompt to English first)
+    en_prompt = prompt
+    try:
+        en_prompt = analyze_and_chat(
+            f"Translate/expand this image request into a vivid 15-word English image-generation prompt (output ONLY the English prompt): {prompt}"
+        ) or prompt
+    except Exception:
+        pass
+    import urllib.parse, requests
+    url = f"https://image.pollinations.ai/prompt/{urllib.parse.quote(en_prompt[:300])}?width=1024&height=1024&nologo=true"
+    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=45)
+    r.raise_for_status()
+    fd, img_path = tempfile.mkstemp(prefix="img_gen_", suffix=".jpg", dir=out_dir)
+    os.close(fd)
+    with open(img_path, "wb") as f:
+        f.write(r.content)
+    return img_path
+
+
+def convert_to_webp_sticker(image_path: str, out_dir: str = "/tmp/wa_media") -> str:
+    os.makedirs(out_dir, exist_ok=True)
+    from PIL import Image, ImageOps
+    fd, webp_path = tempfile.mkstemp(prefix="stk_", suffix=".webp", dir=out_dir)
+    os.close(fd)
+    with Image.open(image_path) as im:
+        im = im.convert("RGBA")
+        im = ImageOps.contain(im, (512, 512), method=Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        canvas.paste(im, ((512 - im.width) // 2, (512 - im.height) // 2), im)
+        canvas.save(webp_path, "WEBP", quality=85, lossless=False)
+    return webp_path
+
+
+def fetch_and_translate_movie_sub(query: str, out_dir: str = "/tmp/wa_media") -> str:
+    import requests
+    clean_q = re.sub(r"\b(sub|subs|subtitle|subtitles|sinhala|sinhalen|srt|denna|deepan|ona)\b", "", query, flags=re.I).strip()
+    if not clean_q:
+        clean_q = query
+    r = requests.get(f"https://yts-subs.com/search/{requests.utils.quote(clean_q)}", headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+    r.raise_for_status()
+    m_imdb = re.search(r"/movie-imdb/(tt\d+)", r.text)
+    if not m_imdb:
+        raise RuntimeError(f"'{clean_q}' සඳහා English subtitle එකක් හම්බුනේ නෑ")
+    r2 = requests.get(f"https://yts-subs.com/movie-imdb/{m_imdb.group(1)}", headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+    eng = re.findall(r'/subtitles/[^\s"\'<>]*english[^\s"\'<>]*', r2.text, re.I)
+    if not eng:
+        raise RuntimeError(f"'{clean_q}' සඳහා English subtitle track එකක් හම්බුනේ නෑ")
+    r3 = requests.get(f"https://yts-subs.com{eng[0]}", headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+    m_dl = re.search(r'data-link="([^"]+)"', r3.text)
+    if not m_dl:
+        raise RuntimeError("Subtitle ZIP link එක ගන්න බැරි වුණා")
+    zip_url = base64.b64decode(m_dl.group(1)).decode("utf-8", errors="ignore")
+    rz = requests.get(zip_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
+    rz.raise_for_status()
+    os.makedirs(out_dir, exist_ok=True)
+    fd, zp = tempfile.mkstemp(prefix="sub_", suffix=".zip", dir=out_dir)
+    os.close(fd)
+    with open(zp, "wb") as f:
+        f.write(rz.content)
+    return translate_subtitle_file(zp, out_dir=out_dir)
 
 
 def translate_subtitle_file(sub_path: str, out_dir: str = "/tmp/wa_media") -> str:
@@ -279,8 +354,8 @@ def translate_subtitle_file(sub_path: str, out_dir: str = "/tmp/wa_media") -> st
 
     trans_targets = [(i, body) for i, (_, body) in enumerate(parsed) if body]
     translated = {}
-    batches = [trans_targets[i : i + 35] for i in range(0, len(trans_targets), 35)]
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    batches = [trans_targets[i : i + 120] for i in range(0, len(trans_targets), 120)]
+    with ThreadPoolExecutor(max_workers=2) as ex:
         for res_map in ex.map(translate_batch, batches):
             translated.update(res_map)
 
@@ -321,7 +396,7 @@ def create_unicode_pdf(text_note: str = "", image_paths: list = None, out_dir: s
 {''.join(img_tags)}
 </body></html>"""
 
-    fd, pdf_path = tempfile.mkstemp(prefix="nexus_doc_", suffix=".pdf", dir=out_dir)
+    fd, pdf_path = tempfile.mkstemp(prefix="filmfeed_doc_", suffix=".pdf", dir=out_dir)
     os.close(fd)
     HTML(string=doc_html).write_pdf(pdf_path)
     return pdf_path
@@ -335,37 +410,65 @@ def mute_video(video_path: str, out_dir: str = "/tmp/wa_media") -> str:
     return out_path
 
 
+def dub_video(video_path: str, voice_ogg_path: str, out_dir: str = "/tmp/wa_media") -> str:
+    os.makedirs(out_dir, exist_ok=True)
+    fd, out_path = tempfile.mkstemp(prefix="dubbed_", suffix=".mp4", dir=out_dir)
+    os.close(fd)
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", video_path, "-i", voice_ogg_path, "-c:v", "copy", "-c:a", "aac", "-map", "0:v:0", "-map", "1:a:0", "-shortest", out_path],
+        check=True,
+        capture_output=True,
+    )
+    return out_path
+
+
 def sound_studio_merge(media_path: str, media_type: str, sound_query: str, out_dir: str = "/tmp/wa_media") -> tuple:
     os.makedirs(out_dir, exist_ok=True)
     fd, aud_path = tempfile.mkstemp(prefix="yt_sfx_", suffix=".m4a", dir=out_dir)
     os.close(fd)
     os.remove(aud_path)
-    subprocess.run(
-        ["yt-dlp", "-f", "bestaudio", "-x", "--audio-format", "m4a", "--download-sections", "*0:00-0:15", "-o", aud_path, f"ytsearch1:{sound_query}"],
-        check=True,
-        capture_output=True,
-    )
+    yt_base = ["yt-dlp", "--no-check-certificates", "--extractor-args", "youtube:player_client=android,ios,mweb", "-f", "bestaudio/best", "-x", "--audio-format", "m4a"]
+    try:
+        subprocess.run(yt_base + ["--download-sections", "*0:00-0:15", "-o", aud_path, f"ytsearch1:{sound_query}"], check=True, capture_output=True)
+    except Exception:
+        fd_tmp, full_aud = tempfile.mkstemp(prefix="yt_full_", suffix=".m4a", dir=out_dir)
+        os.close(fd_tmp)
+        os.remove(full_aud)
+        subprocess.run(yt_base + ["-o", full_aud, f"ytsearch1:{sound_query}"], check=True, capture_output=True)
+        dl_files = sorted([os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.startswith(os.path.basename(full_aud).split(".")[0])], key=os.path.getmtime, reverse=True)
+        subprocess.run(["ffmpeg", "-y", "-i", dl_files[0], "-t", "15", "-c", "copy", aud_path], check=True, capture_output=True)
+
     if media_type == "video":
         fd2, out_vid = tempfile.mkstemp(prefix="sfx_vid_", suffix=".mp4", dir=out_dir)
         os.close(fd2)
         subprocess.run(
-            ["ffmpeg", "-y", "-i", media_path, "-i", aud_path, "-c:v", "copy", "-map", "0:v:0", "-map", "1:a:0", "-shortest", out_vid],
+            ["ffmpeg", "-y", "-i", media_path, "-i", aud_path, "-c:v", "copy", "-c:a", "aac", "-map", "0:v:0", "-map", "1:a:0", "-shortest", out_vid],
             check=True,
             capture_output=True,
         )
         os.remove(aud_path)
         return "video", out_vid
     if media_type in ("image", "sticker"):
+        img_in = media_path
+        if media_path.lower().endswith(".webp") or media_type == "sticker":
+            from PIL import Image
+            fd_png, png_path = tempfile.mkstemp(prefix="stk_png_", suffix=".png", dir=out_dir)
+            os.close(fd_png)
+            with Image.open(media_path) as im:
+                bg = Image.new("RGBA", im.size, (18, 20, 28, 255))
+                im_rgba = im.convert("RGBA")
+                bg.paste(im_rgba, (0, 0), im_rgba)
+                bg.convert("RGB").save(png_path, "PNG")
+            img_in = png_path
         fd2, out_vid = tempfile.mkstemp(prefix="sfx_pic_", suffix=".mp4", dir=out_dir)
         os.close(fd2)
         subprocess.run(
-            ["ffmpeg", "-y", "-loop", "1", "-i", media_path, "-i", aud_path, "-c:v", "libx264", "-tune", "stillimage", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-shortest", out_vid],
+            ["ffmpeg", "-y", "-loop", "1", "-i", img_in, "-i", aud_path, "-c:v", "libx264", "-tune", "stillimage", "-pix_fmt", "yuv420p", "-c:a", "aac", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-shortest", out_vid],
             check=True,
             capture_output=True,
         )
         os.remove(aud_path)
         return "video", out_vid
-    # Otherwise convert to voice note
     fd2, out_ogg = tempfile.mkstemp(prefix="sfx_voice_", suffix=".ogg", dir=out_dir)
     os.close(fd2)
     subprocess.run(["ffmpeg", "-y", "-i", aud_path, "-c:a", "libopus", "-b:a", "48k", out_ogg], check=True, capture_output=True)
@@ -375,11 +478,17 @@ def sound_studio_merge(media_path: str, media_type: str, sound_query: str, out_d
 
 def download_social(url: str, audio_only: bool = False, out_dir: str = "/tmp/wa_media") -> tuple:
     os.makedirs(out_dir, exist_ok=True)
-    tmpl = os.path.join(out_dir, "dl_%(id)s.%(ext)s")
+    tag = f"dl_{os.getpid()}_{abs(hash(url)) % 100000}"
+    tmpl = os.path.join(out_dir, f"{tag}.%(ext)s")
+    common = ["yt-dlp", "--no-check-certificates", "--geo-bypass", "--no-playlist", "--extractor-args", "youtube:player_client=android,ios,mweb"]
     if audio_only:
-        subprocess.run(["yt-dlp", "-x", "--audio-format", "mp3", "-o", tmpl, url], check=True, capture_output=True)
-        files = sorted([os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.startswith("dl_")], key=os.path.getmtime, reverse=True)
+        subprocess.run(common + ["-x", "--audio-format", "mp3", "-o", tmpl, url], check=True, capture_output=True)
+        files = sorted([os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.startswith(tag)], key=os.path.getmtime, reverse=True)
         return "document", files[0]
-    subprocess.run(["yt-dlp", "-f", "best[ext=mp4][filesize<60M]/best[ext=mp4]/best", "--merge-output-format", "mp4", "-o", tmpl, url], check=True, capture_output=True)
-    files = sorted([os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.startswith("dl_")], key=os.path.getmtime, reverse=True)
+    subprocess.run(
+        common + ["-f", "best[ext=mp4][filesize<60M]/bv*[filesize<60M]+ba/best[ext=mp4]/b", "--merge-output-format", "mp4", "-o", tmpl, url],
+        check=True,
+        capture_output=True,
+    )
+    files = sorted([os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.startswith(tag)], key=os.path.getmtime, reverse=True)
     return "video", files[0]

@@ -148,6 +148,9 @@ def _build_branded_poster(candidate: dict, resolved: dict, requester_name: str, 
 
 
 def _download_verified_video(dl_url: str, dest: str, referer: str = ""):
+    if "t.me/" in dl_url.lower() or "telegram.me/" in dl_url.lower():
+        raise RuntimeError(f"Telegram-only link cannot be direct-downloaded: {dl_url}")
+
     if "drive.google.com" in dl_url or "docs.google.com" in dl_url:
         try:
             import gdown
@@ -156,6 +159,18 @@ def _download_verified_video(dl_url: str, dest: str, referer: str = ""):
                 return
         except Exception as e:
             print(f"[MovieDL] gdown note: {e}")
+
+    # Try 8-thread parallel fast_downloader first for R2 / Pixeldrain / CDN speed
+    try:
+        import fast_downloader
+        ok = fast_downloader.fast_download(dl_url, dest, referer=referer or None)
+        if ok and os.path.exists(dest) and os.path.getsize(dest) >= 512 * 1024:
+            with open(dest, "rb") as f:
+                head = f.read(64).lstrip().lower()
+            if not (head.startswith(b"<!doctype") or head.startswith(b"<html") or head.startswith(b"{")):
+                return
+    except Exception as e:
+        print(f"[MovieDL] fast_downloader fallback note: {e}")
 
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     if referer:
@@ -210,14 +225,16 @@ def resolve_and_download(candidate: dict, quality: str = "720p", requester_name:
         resolved = legacy_resolver.resolve_baiscopes_movie(url, requested_quality=quality)
     else:
         resolved = legacy_resolver.resolve_cinesubz_with_scraper(url, requested_quality=quality)
-        # Keep under WhatsApp 2 GB document upload cap
+        # Skip Telegram-only links and oversized (>1.25 GB) files for fast reliable WhatsApp upload
+        if resolved and resolved.get("is_telegram"):
+            resolved = None
         if resolved and resolved.get("direct_url") and quality != "480p":
             stxt = (resolved.get("size_text") or "").upper()
             m_gb = re.search(r"([\d.]+)\s*GB", stxt)
-            if m_gb and float(m_gb.group(1)) > 1.85:
-                print(f"[MovieBridge] {stxt} exceeds 1.85 GB WhatsApp cap; trying 480p...")
+            if m_gb and float(m_gb.group(1)) > 1.25:
+                print(f"[MovieBridge] {stxt} > 1.25 GB; switching to 480p for fast WhatsApp upload...")
                 fb_480 = legacy_resolver.resolve_cinesubz_with_scraper(url, requested_quality="480p")
-                if fb_480 and fb_480.get("direct_url"):
+                if fb_480 and fb_480.get("direct_url") and not fb_480.get("is_telegram"):
                     resolved = fb_480
 
     if not resolved or not resolved.get("direct_url"):

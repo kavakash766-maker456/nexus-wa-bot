@@ -961,11 +961,13 @@ def resolve_cinesubz_with_scraper(movie_url: str, requested_quality: str = None)
                 if d not in ordered:
                     ordered.append(d)
 
+            tg_fallback = None
             for entry in ordered:
                 direct = scraper.resolve_download_link(entry.get("zt_url"))
                 if direct:
+                    is_tg = "telegram" in direct.lower() or "t.me" in direct.lower()
                     thumb = make_thumbnail_b64(movie.get("backdrop") or movie.get("poster") or "")
-                    return {
+                    payload = {
                         "success": True,
                         "title": movie.get("title") or "Movie",
                         "year": movie.get("year"),
@@ -976,8 +978,14 @@ def resolve_cinesubz_with_scraper(movie_url: str, requested_quality: str = None)
                         "quality": entry.get("quality") or requested_quality or "720p",
                         "size_text": entry.get("size_text", ""),
                         "direct_url": direct,
-                        "is_telegram": "telegram" in direct.lower() or "t.me" in direct.lower(),
+                        "is_telegram": is_tg,
                     }
+                    if not is_tg:
+                        return payload
+                    if tg_fallback is None:
+                        tg_fallback = payload
+            if tg_fallback:
+                return tg_fallback
             return {"error": "CineSubz ඩවුන්ලෝඩ් සබැඳි Extract කරගත නොහැකි විය.", "success": False}
         except Exception as err:
             if attempt < 2:

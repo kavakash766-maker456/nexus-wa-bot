@@ -657,16 +657,20 @@ class CineSubzScraper:
         try:
             import subprocess, json
             js_script = os.path.join(os.path.dirname(__file__), "csplayer_resolver.js")
-            node_cmd = "node"
-            res = subprocess.run([node_cmd, js_script, drive_url], capture_output=True, text=True, timeout=30)
+            env = os.environ.copy()
+            nm_dir = os.path.join(os.path.dirname(__file__), "node_modules")
+            env["NODE_PATH"] = nm_dir + (os.pathsep + env["NODE_PATH"] if env.get("NODE_PATH") else "")
+            res = subprocess.run(["node", js_script, drive_url], capture_output=True, text=True, timeout=35, env=env)
             if res.returncode == 0 and res.stdout:
                 json_match = re.search(r"\{[\s\S]*\}", res.stdout)
                 if json_match:
                     data = json.loads(json_match.group(0))
                     if data.get("success") and data.get("direct_url"):
                         return data["direct_url"]
-        except Exception:
-            pass
+            elif res.stderr:
+                print(f"[csplayer_resolver.js] err: {res.stderr.strip()[:200]}")
+        except Exception as ex:
+            print(f"[csplayer_resolver.js] exc: {ex}")
 
         parts = urllib.parse.urlsplit(drive_url)
         host = f"{parts.scheme}://{parts.netloc}"
