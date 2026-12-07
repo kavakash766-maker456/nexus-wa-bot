@@ -210,6 +210,15 @@ def resolve_and_download(candidate: dict, quality: str = "720p", requester_name:
         resolved = legacy_resolver.resolve_baiscopes_movie(url, requested_quality=quality)
     else:
         resolved = legacy_resolver.resolve_cinesubz_with_scraper(url, requested_quality=quality)
+        # Keep under WhatsApp 2 GB document upload cap
+        if resolved and resolved.get("direct_url") and quality != "480p":
+            stxt = (resolved.get("size_text") or "").upper()
+            m_gb = re.search(r"([\d.]+)\s*GB", stxt)
+            if m_gb and float(m_gb.group(1)) > 1.85:
+                print(f"[MovieBridge] {stxt} exceeds 1.85 GB WhatsApp cap; trying 480p...")
+                fb_480 = legacy_resolver.resolve_cinesubz_with_scraper(url, requested_quality="480p")
+                if fb_480 and fb_480.get("direct_url"):
+                    resolved = fb_480
 
     if not resolved or not resolved.get("direct_url"):
         print(f"[MovieBridge] Primary source failed for {candidate['title']}, trying fallback_search_movie...")
@@ -246,4 +255,5 @@ def resolve_and_download(candidate: dict, quality: str = "720p", requester_name:
         "rating": candidate.get("rating") or "",
         "description": (resolved.get("description") or "")[:300],
         "poster_card_path": poster_card_path,
+        "direct_url": dl_url,
     }

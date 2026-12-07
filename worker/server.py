@@ -183,8 +183,16 @@ async def handle_event(request: web.Request) -> web.Response:
     return web.json_response({"actions": actions})
 
 
-async def process_movie_delivery(chosen: dict, requester_jid: str, target_groups: list) -> list:
-    actions = []
+async def _push_go_action(action: dict):
+    import aiohttp
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1200)) as sess:
+        async with sess.post("http://127.0.0.1:8788/send", json=action) as resp:
+            if resp.status >= 300:
+                body = await resp.text()
+                raise RuntimeError(f"WhatsApp send failed ({resp.status}): {body[:300]}")
+
+
+async def _bg_deliver_movie(chosen: dict, requester_jid: str, target_groups: list):
     dest_jids = target_groups if target_groups else [requester_jid]
     try:
         dl = await asyncio.to_thread(mb.resolve_and_download, chosen, "720p")
@@ -206,16 +214,16 @@ async def process_movie_delivery(chosen: dict, requester_jid: str, target_groups
 
         for gjid in dest_jids:
             if dl.get("poster_card_path") and os.path.exists(dl["poster_card_path"]):
-                actions.append({
+                await _push_go_action({
                     "type": "image",
                     "target_jid": gjid,
                     "file_path": dl["poster_card_path"],
                     "caption": detail_card,
                 })
             else:
-                actions.append({"type": "text", "target_jid": gjid, "text": detail_card})
+                await _push_go_action({"type": "text", "target_jid": gjid, "text": detail_card})
 
-            actions.append({
+            await _push_go_action({
                 "type": "document",
                 "target_jid": gjid,
                 "file_path": dl["file_path"],
@@ -225,18 +233,30 @@ async def process_movie_delivery(chosen: dict, requester_jid: str, target_groups
             })
 
         if dest_jids != [requester_jid]:
-            actions.append({
+            await _push_go_action({
                 "type": "text",
                 "target_jid": requester_jid,
                 "text": f"✅ *{dl['title']}* ගෲප් එකට ලස්සනට දැම්මා!",
             })
     except Exception as e:
-        actions.append({
-            "type": "text",
-            "target_jid": requester_jid,
-            "text": f"😔 *{chosen['title']}* ගන්න බැරි වුණානේ: {e}",
-        })
-    return actions
+        print(f"[MovieDeliver] Error: {e}")
+        try:
+            await _push_go_action({
+                "type": "text",
+                "target_jid": requester_jid,
+                "text": f"😔 *{chosen['title']}* ගෲප් එකට දාන්න බැරි වුණානේ: {e}",
+            })
+        except Exception as e2:
+            print(f"[MovieDeliver] Notify error: {e2}")
+
+
+async def process_movie_delivery(chosen: dict, requester_jid: str, target_groups: list) -> list:
+    asyncio.create_task(_bg_deliver_movie(chosen, requester_jid, target_groups))
+    return [{
+        "type": "text",
+        "target_jid": requester_jid,
+        "text": f"⏳ *{chosen['title']}* download වෙනවා... ටික වෙලාවක් ඉන්න හරිද!",
+    }]
 
 
 async def health(request: web.Request) -> web.Response:

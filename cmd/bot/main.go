@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -122,6 +123,32 @@ func main() {
 					fmt.Printf("[Vault] Sync note: %v\n", err)
 				}
 			}
+		}
+	}()
+
+	// Local callback server for async background deliveries (movies, big media)
+	go func() {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/send", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var act worker.OutgoingAction
+			if err := json.NewDecoder(r.Body).Decode(&act); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if err := executeAction(ctx, client, act); err != nil {
+				fmt.Printf("[CallbackSend] Action (%s) error: %v\n", act.Type, err)
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("OK"))
+		})
+		if err := http.ListenAndServe("127.0.0.1:8788", mux); err != nil {
+			fmt.Printf("[CallbackServer] Error: %v\n", err)
 		}
 	}()
 
