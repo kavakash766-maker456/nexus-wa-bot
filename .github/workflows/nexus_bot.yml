@@ -41,7 +41,7 @@ jobs:
       - name: Install System Dependencies (FFmpeg & Noto Sinhala Fonts)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf2.0-0 libffi-dev fonts-noto-core fonts-noto-ui-core fonts-dejavu
+          sudo apt-get install -y --no-install-recommends ffmpeg libpango-1.0-0 libpangocairo-1.0-0 libffi-dev fonts-noto-core fonts-noto-ui-core fonts-dejavu
           ffmpeg -version | head -n 1
 
       - name: Install Python Studio Dependencies
