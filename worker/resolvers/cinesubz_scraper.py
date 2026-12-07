@@ -635,6 +635,14 @@ class CineSubzScraper:
             for s in searches:
                 if s in url:
                     url = url.replace(s, repl)
+                    if ".mp4?bot=cscloud2bot&code=" in url:
+                        url = url.replace(".mp4?bot=cscloud2bot&code=", "?ext=mp4&bot=cscloud2bot&code=")
+                    elif ".mp4" in url:
+                        url = url.replace(".mp4", "?ext=mp4")
+                    elif ".mkv?bot=cscloud2bot&code=" in url:
+                        url = url.replace(".mkv?bot=cscloud2bot&code=", "?ext=mkv&bot=cscloud2bot&code=")
+                    elif ".mkv" in url:
+                        url = url.replace(".mkv", "?ext=mkv")
                     return url
         return url
 

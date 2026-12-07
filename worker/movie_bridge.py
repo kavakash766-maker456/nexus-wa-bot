@@ -17,6 +17,12 @@ import poster_styler
 
 def search_movies(query: str, limit: int = 4):
     """Search CineSubz, Anime, SinhalaSub, and Baiscopes and return deduplicated candidates with metadata."""
+    clean_q = re.sub(r"\b(movie|movies|film|films|eka|ekak|denna|deepan|danna|ona|one|mata|please|pls|download|sinhala|subtitles|subtitle|sub)\b", " ", query, flags=re.I)
+    clean_q = re.sub(r"[මූවිෆිල්ම්එකදෙන්නඕනෙ]+", " ", clean_q).strip()
+    clean_q = re.sub(r"\s+", " ", clean_q).strip()
+    if len(clean_q) >= 2:
+        query = clean_q
+
     results = []
     seen = set()
 
@@ -112,8 +118,14 @@ def _download_poster(poster_url: str, out_dir: str) -> str:
 
 
 def _build_branded_poster(candidate: dict, resolved: dict, requester_name: str, out_dir: str) -> str:
-    poster_url = resolved.get("poster") or candidate.get("poster") or ""
-    backdrop_url = resolved.get("backdrop") or ""
+    res_poster = resolved.get("poster") or ""
+    if res_poster.startswith("data:"):
+        res_poster = ""
+    res_backdrop = resolved.get("backdrop") or ""
+    if res_backdrop.startswith("data:"):
+        res_backdrop = ""
+    poster_url = res_poster or candidate.get("poster") or ""
+    backdrop_url = res_backdrop or ""
     raw_poster = _download_poster(poster_url, out_dir)
     if not raw_poster:
         return ""
