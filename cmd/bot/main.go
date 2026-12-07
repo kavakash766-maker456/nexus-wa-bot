@@ -87,7 +87,7 @@ func main() {
 		if botPhone != "" {
 			go func() {
 				time.Sleep(3 * time.Second)
-				code, err := client.PairPhone(botPhone, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+				code, err := client.PairPhone(ctx, botPhone, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
 				if err != nil {
 					fmt.Printf("[PairCode] Error: %v\n", err)
 				} else {
@@ -143,7 +143,7 @@ func handleMessage(ctx context.Context, client *whatsmeow.Client, wClient *worke
 
 	// Handle Poll Votes
 	if v.Message.PollUpdateMessage != nil {
-		vote, err := client.DecryptPollVote(v)
+		vote, err := client.DecryptPollVote(ctx, v)
 		if err != nil {
 			fmt.Printf("[Poll] Decrypt error: %v\n", err)
 			return
@@ -393,20 +393,20 @@ func downloadIncomingMedia(ctx context.Context, client *whatsmeow.Client, v *eve
 	switch {
 	case m.ImageMessage != nil:
 		mtype, mime, fname = "image", m.ImageMessage.GetMimetype(), v.Info.ID+".jpg"
-		data, err = client.Download(m.ImageMessage)
+		data, err = client.Download(ctx, m.ImageMessage)
 	case m.StickerMessage != nil:
 		mtype, mime, fname = "sticker", "image/webp", v.Info.ID+".webp"
-		data, err = client.Download(m.StickerMessage)
+		data, err = client.Download(ctx, m.StickerMessage)
 	case m.AudioMessage != nil:
 		mtype, mime, fname = "audio", m.AudioMessage.GetMimetype(), v.Info.ID+".ogg"
-		data, err = client.Download(m.AudioMessage)
+		data, err = client.Download(ctx, m.AudioMessage)
 	case m.VideoMessage != nil:
 		mtype, mime, fname = "video", m.VideoMessage.GetMimetype(), v.Info.ID+".mp4"
-		data, err = client.Download(m.VideoMessage)
+		data, err = client.Download(ctx, m.VideoMessage)
 	case m.DocumentMessage != nil:
 		mtype, mime = "document", m.DocumentMessage.GetMimetype()
 		fname = orDefault(m.DocumentMessage.GetFileName(), v.Info.ID+".bin")
-		data, err = client.Download(m.DocumentMessage)
+		data, err = client.Download(ctx, m.DocumentMessage)
 	default:
 		return "", "", "", ""
 	}
