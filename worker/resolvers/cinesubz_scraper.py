@@ -526,6 +526,7 @@ class CineSubzScraper:
             if season == 0 or ep_num == 0:
                 m_se = (re.search(r"[-_]s(\d+)e(\d+)", href_clean, re.I)
                         or re.search(r"(\d+)x(\d+)", href_clean, re.I)
+                        or re.search(r"-(\d+)-(\d+)/?$", href_clean)
                         or re.search(r"s(\d+)e(\d+)", ep_title, re.I)
                         or re.search(r"(\d+)x(\d+)", ep_title, re.I))
                 if m_se:

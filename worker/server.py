@@ -193,6 +193,12 @@ async def _bg_deliver_website_request(cmd: dict, requester_jid: str, dest_jids: 
 
             year_line = f"📅 *Year:* {dl['year']}\n" if dl.get("year") else ""
             rating_line = f"⭐ *Rating:* {dl['rating']}/10\n" if dl.get("rating") else ""
+            promo_footer = (
+                "\n━━━━━━━━━━━━━━━━━━━━\n"
+                "🌐 *Request More Movies & TV Series:*\n"
+                "👉 https://web-umber-six-e1un7z6257.vercel.app\n"
+                "👑 _Ad-Free VIP & 4K Quality Selection Available!_"
+            )
             detail_card = (
                 f"🎬 *FILMFEED CINEMA RELEASE* 🍿\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -203,6 +209,7 @@ async def _bg_deliver_website_request(cmd: dict, requester_jid: str, dest_jids: 
                 f"{token_str}\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"🍿 _චිත්‍රපටය මේ දැන්ම ලැබෙනු ඇත..._"
+                f"{promo_footer}"
             )
 
             if dl.get("poster_card_path") and os.path.exists(dl["poster_card_path"]):
@@ -218,7 +225,7 @@ async def _bg_deliver_website_request(cmd: dict, requester_jid: str, dest_jids: 
                     "file_path": dl["file_path"],
                     "file_name": dl["file_name"],
                     "mime_type": "video/mp4",
-                    "caption": f"🎬 *{dl['title']}* ({dl['quality']})\n📥 *FILMFEED 4K HUB*",
+                    "caption": f"🎬 *{dl['title']}* ({dl['quality']})\n📥 *FILMFEED 4K HUB*\n🌐 https://web-umber-six-e1un7z6257.vercel.app",
                 },
             )
             if dest_jids != [requester_jid]:
@@ -263,6 +270,12 @@ async def _bg_deliver_website_request(cmd: dict, requester_jid: str, dest_jids: 
             if poster_card:
                 cleanup.append(poster_card)
 
+            promo_footer = (
+                "\n━━━━━━━━━━━━━━━━━━━━\n"
+                "🌐 *Request More Movies & TV Series:*\n"
+                "👉 https://web-umber-six-e1un7z6257.vercel.app\n"
+                "👑 _Ad-Free VIP & 4K Quality Selection Available!_"
+            )
             detail_card = (
                 f"🎬 *FILMFEED SERIES RELEASE* 🍿\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -271,37 +284,47 @@ async def _bg_deliver_website_request(cmd: dict, requester_jid: str, dest_jids: 
                 f"{token_str}\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"🍿 _Episodes ටික දැන් ලැබෙනු ඇත..._"
+                f"{promo_footer}"
             )
             if poster_card and os.path.exists(poster_card):
                 await _send_to_all(dest_jids, lambda gjid: {"type": "image", "target_jid": gjid, "file_path": poster_card, "caption": detail_card})
             else:
                 await _send_to_all(dest_jids, lambda gjid: {"type": "text", "target_jid": gjid, "text": detail_card})
 
+            failed_eps = []
             for ep in filtered:
+                ep_tag = f"S{ep['season']:02d}E{ep['episode']:02d}"
                 ep_cand = {
-                    "title": f"{cand['title']} - S{ep['season']:02d}E{ep['episode']:02d}",
+                    "title": f"{cand['title']} - {ep_tag}",
                     "url": ep["url"],
                     "source": ep.get("source") or cand.get("source"),
                     "poster": cand.get("poster") or "",
                     "is_episode": True,
                 }
-                dl = await asyncio.to_thread(mb.resolve_and_download, ep_cand, quality, "Member", "/tmp/wa_media", True)
-                cleanup.append(dl["file_path"])
-                await _send_to_all(
-                    dest_jids,
-                    lambda gjid, d=dl, e=ep: {
-                        "type": "document",
-                        "target_jid": gjid,
-                        "file_path": d["file_path"],
-                        "file_name": d["file_name"],
-                        "mime_type": "video/mp4",
-                        "caption": f"📺 *{cand['title']}* • S{e['season']:02d}E{e['episode']:02d} ({d['quality']} • {d['size_text']})\n📥 *FILMFEED 4K HUB*",
-                    },
-                )
-                _safe_rm(dl["file_path"])
+                try:
+                    dl = await asyncio.to_thread(mb.resolve_and_download, ep_cand, quality, "Member", "/tmp/wa_media", True)
+                    cleanup.append(dl["file_path"])
+                    await _send_to_all(
+                        dest_jids,
+                        lambda gjid, d=dl, e=ep: {
+                            "type": "document",
+                            "target_jid": gjid,
+                            "file_path": d["file_path"],
+                            "file_name": d["file_name"],
+                            "mime_type": "video/mp4",
+                            "caption": f"📺 *{cand['title']}* • S{e['season']:02d}E{e['episode']:02d} ({d['quality']} • {d['size_text']})\n📥 *FILMFEED 4K HUB*\n🌐 https://web-umber-six-e1un7z6257.vercel.app",
+                        },
+                    )
+                    _safe_rm(dl["file_path"])
+                except Exception as ep_err:
+                    print(f"[WebsiteDeliver] Episode {ep_tag} failed: {ep_err}")
+                    failed_eps.append(ep_tag)
 
             if dest_jids != [requester_jid]:
-                await _push_go_action({"type": "text", "target_jid": requester_jid, "text": f"✅ *{cand['title']}* ({ep_label}) ගෲප් වෙත upload කළා!"})
+                msg_done = f"✅ *{cand['title']}* ({ep_label}) ගෲප් වෙත upload කළා!"
+                if failed_eps:
+                    msg_done += f"\n⚠️ ({', '.join(failed_eps)} link broken නිසා skip කළා)"
+                await _push_go_action({"type": "text", "target_jid": requester_jid, "text": msg_done})
 
     except Exception as e:
         print(f"[WebsiteDeliver] Error: {e}")
